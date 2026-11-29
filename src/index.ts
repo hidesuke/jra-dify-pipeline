@@ -51,6 +51,10 @@ export interface Env {
   CF_ACCESS_TEAM_DOMAIN?: string;
   CF_ACCESS_AUD?: string;
   CF_ACCESS_ALLOWED_EMAIL?: string;
+  /** Service Token 名。未設定なら grok-bot-api。Client Secret は入れない */
+  CF_ACCESS_ALLOWED_SERVICE_TOKENS?: string;
+  /** Service Token の Client ID。未設定なら Client ID では通さない。Client Secret は入れない */
+  CF_ACCESS_ALLOWED_CLIENT_IDS?: string;
   PREDICT_SECRET?: string;
   /** Cloudflare Email Service（send_email バインディング） */
   EMAIL?: import("./notify").SendEmailBinding;

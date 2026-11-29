@@ -2,14 +2,45 @@ export interface PredictAuthEnv {
   CF_ACCESS_TEAM_DOMAIN?: string;
   CF_ACCESS_AUD?: string;
   CF_ACCESS_ALLOWED_EMAIL?: string;
+  /**
+   * 許可する Service Token 名（JWT の common_name）。カンマ区切り。
+   * 未設定または空なら `grok-bot-api` だけ。値を書くとその一覧に置き換わる。
+   * Vars でも Secret でもよい。Client Secret は入れない。
+   */
+  CF_ACCESS_ALLOWED_SERVICE_TOKENS?: string;
+  /**
+   * 許可する Service Token の Client ID。カンマ区切り。
+   * 未設定または空なら Client ID では通さない（BASHIRA の ACCESS_CLIENT_ID_* が空のときと同じ）。
+   * Client Secret は入れない。
+   */
+  CF_ACCESS_ALLOWED_CLIENT_IDS?: string;
   PREDICT_SECRET?: string;
 }
 
-type AccessExecutionContext = ExecutionContext & {
+/** 未設定時に許可する Service Token 名。BASHIRA が common_name の grok をコード側の既定にしているのと同じ扱い。 */
+export const DEFAULT_SERVICE_TOKEN_NAME = "grok-bot-api";
+
+type AccessJwtIdentity = {
+  email?: string;
+  commonName?: string;
+  sub?: string;
+};
+
+type RuntimeAccessIdentity = {
+  email?: string;
+  [key: string]: unknown;
+};
+
+type AccessExecutionContext = {
   access?: {
-    getIdentity?: () => Promise<{ email?: string } | undefined>;
+    getIdentity?: () => Promise<RuntimeAccessIdentity | undefined>;
   };
 };
+
+function stringClaim(identity: { [key: string]: unknown }, key: string): string | undefined {
+  const value = identity[key];
+  return typeof value === "string" ? value : undefined;
+}
 
 function b64urlToBytes(input: string): Uint8Array {
   const pad = "=".repeat((4 - (input.length % 4)) % 4);
@@ -20,11 +51,73 @@ function b64urlToBytes(input: string): Uint8Array {
   return out;
 }
 
+function splitList(raw: string | undefined): string[] {
+  return (raw ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 function emailAllowed(email: string | undefined, env: PredictAuthEnv): boolean {
   if (!email) return false;
   const allow = env.CF_ACCESS_ALLOWED_EMAIL?.trim().toLowerCase();
   if (!allow) return true;
   return email.toLowerCase() === allow;
+}
+
+/**
+ * 未設定・空は既定のトークン名だけ。BASHIRA の Client ID が空でも common_name の grok は通る、の対応。
+ * 非空のときはその一覧だけ（既定名は自動では足さない）。
+ */
+export function configuredServiceTokenNames(env: PredictAuthEnv): string[] {
+  const raw = env.CF_ACCESS_ALLOWED_SERVICE_TOKENS;
+  if (raw === undefined || raw.trim() === "") return [DEFAULT_SERVICE_TOKEN_NAME];
+  return splitList(raw);
+}
+
+/** 未設定・空は空リスト。Client ID を設定するまで Client ID では一致させない。 */
+export function configuredAccessClientIds(env: PredictAuthEnv): string[] {
+  return splitList(env.CF_ACCESS_ALLOWED_CLIENT_IDS);
+}
+
+function listHas(value: string, list: string[], foldCase: boolean): boolean {
+  const left = foldCase ? value.toLowerCase() : value;
+  return list.some((item) => (foldCase ? item.toLowerCase() : item) === left);
+}
+
+/** 署名済みクレームが許可トークン名、または許可 Client ID と一致するか。 */
+function claimAllowed(claim: string | undefined, env: PredictAuthEnv): boolean {
+  const value = claim?.trim();
+  if (!value) return false;
+  if (listHas(value, configuredServiceTokenNames(env), true)) return true;
+  return listHas(value, configuredAccessClientIds(env), false);
+}
+
+/**
+ * BASHIRA の identifyCaller と同じく、CF-Access-Client-Id を設定済み Client ID と比較する。
+ * common_name がある JWT はクレームだけで判断し、未許可の名前はヘッダーでは覆さない。
+ */
+function clientIdHeaderAllowed(req: Request, identity: AccessJwtIdentity, env: PredictAuthEnv): boolean {
+  if (identity.commonName?.trim()) return false;
+  const headerId = req.headers.get("CF-Access-Client-Id")?.trim() ?? "";
+  if (!headerId) return false;
+  return listHas(headerId, configuredAccessClientIds(env), false);
+}
+
+function serviceTokenAllowed(identity: AccessJwtIdentity, req: Request, env: PredictAuthEnv): boolean {
+  const commonName = identity.commonName?.trim() ?? "";
+  if (commonName) return claimAllowed(commonName, env);
+  if (claimAllowed(identity.sub, env)) return true;
+  return clientIdHeaderAllowed(req, identity, env);
+}
+
+/**
+ * email がある JWT は従来どおりメールだけで判断する。
+ * email が無いときだけ Service Token（common_name / Client ID）を見る。
+ */
+function accessIdentityAllowed(identity: AccessJwtIdentity, req: Request, env: PredictAuthEnv): boolean {
+  if (identity.email) return emailAllowed(identity.email, env);
+  return serviceTokenAllowed(identity, req, env);
 }
 
 function getAccessJwt(req: Request): string | null {
@@ -49,10 +142,7 @@ function audMatches(payloadAud: string | string[] | undefined, allowed: string[]
   return allowed.some((a) => presented.includes(a));
 }
 
-async function verifyAccessJwt(
-  token: string,
-  env: PredictAuthEnv
-): Promise<{ email?: string } | null> {
+async function verifyAccessJwt(token: string, env: PredictAuthEnv): Promise<AccessJwtIdentity | null> {
   const team = env.CF_ACCESS_TEAM_DOMAIN?.replace(/\/$/, "");
   const allowedAuds = configuredAccessAuds(env);
   if (!team || allowedAuds.length === 0) return null;
@@ -61,7 +151,14 @@ async function verifyAccessJwt(
   if (parts.length !== 3) return null;
 
   let header: { alg?: string; kid?: string };
-  let payload: { aud?: string | string[]; email?: string; exp?: number; iss?: string };
+  let payload: {
+    aud?: string | string[];
+    email?: string;
+    exp?: number;
+    iss?: string;
+    sub?: string;
+    common_name?: string;
+  };
   try {
     header = JSON.parse(new TextDecoder().decode(b64urlToBytes(parts[0])));
     payload = JSON.parse(new TextDecoder().decode(b64urlToBytes(parts[1])));
@@ -96,7 +193,11 @@ async function verifyAccessJwt(
     new TextEncoder().encode(`${parts[0]}.${parts[1]}`)
   );
   if (!ok) return null;
-  return { email: payload.email };
+  return {
+    email: typeof payload.email === "string" ? payload.email : undefined,
+    commonName: typeof payload.common_name === "string" ? payload.common_name : undefined,
+    sub: typeof payload.sub === "string" ? payload.sub : undefined
+  };
 }
 
 function bearerToken(req: Request): string | null {
@@ -114,6 +215,9 @@ export function predictAuthConfigured(env: PredictAuthEnv): boolean {
 /**
  * `/run`・`/kick`・`/verify`・`/seed`・`/concurrency` を通してよければ null。拒否なら Response。
  * Access 未設定のまま公開しない。
+ * email が許可されていれば従来どおり通す。email が無い Service Token は、
+ * 署名・AUD・有効期限・issuer を検証した JWT の common_name（トークン名または Client ID）が
+ * 許可リストと一致するときだけ通す。
  */
 export async function authorizePredict(
   req: Request,
@@ -121,9 +225,17 @@ export async function authorizePredict(
   ctx: AccessExecutionContext
 ): Promise<Response | null> {
   try {
-    const identity = await ctx.access?.getIdentity?.();
-    if (identity?.email && emailAllowed(identity.email, env)) {
+    const runtime = await ctx.access?.getIdentity?.();
+    if (runtime?.email && emailAllowed(runtime.email, env)) {
       return null;
+    }
+    if (runtime && !runtime.email) {
+      const commonName = stringClaim(runtime, "common_name")?.trim() ?? "";
+      if (commonName) {
+        if (claimAllowed(commonName, env)) return null;
+      } else if (claimAllowed(stringClaim(runtime, "sub"), env)) {
+        return null;
+      }
     }
   } catch {
     // Access 未接続なら identity API は失敗しうる
@@ -132,7 +244,7 @@ export async function authorizePredict(
   const jwt = getAccessJwt(req);
   if (jwt && env.CF_ACCESS_TEAM_DOMAIN && env.CF_ACCESS_AUD) {
     const identity = await verifyAccessJwt(jwt, env);
-    if (identity && emailAllowed(identity.email, env)) {
+    if (identity && accessIdentityAllowed(identity, req, env)) {
       return null;
     }
   }

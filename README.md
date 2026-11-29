@@ -84,7 +84,7 @@ npm install
 | `npm run dev` | ローカル開発（`wrangler dev`） |
 | `npm run deploy` | 手元から Cloudflare へデプロイ（普段は `main` へのマージで自動） |
 | `npm run tail` | 本番ログを購読 |
-| `npm test` | 1R 検証、シード逆算、scheduled の翌日投入、Dify 同時実行数などのローカルテスト |
+| `npm test` | 1R 検証、シード逆算、scheduled の翌日投入、Dify 同時実行数、Access 認証などのローカルテスト |
 | `npm run cf-typegen` | Worker の型定義を生成 |
 
 その他の Wrangler サブコマンド（login / queues / secret など）は `npx wrangler` で実行します。
@@ -100,11 +100,15 @@ npm install
 | `CF_ACCESS_TEAM_DOMAIN` | `/run`・`/kick`・`/seed`・`/concurrency` 用 | Zero Trust のチーム URL。例: `https://<team>.cloudflareaccess.com` |
 | `CF_ACCESS_AUD` | `/run`・`/kick`・`/seed`・`/concurrency` 用 | Access アプリケーションの Audience（AUD）タグ。パスごとにアプリが分かれる場合はカンマ区切り |
 | `CF_ACCESS_ALLOWED_EMAIL` | いいえ | 許可するメール。未設定なら Access を通ったユーザーなら可。通知先のフォールバックにも使う |
+| `CF_ACCESS_ALLOWED_SERVICE_TOKENS` | いいえ | Service Token の名前（JWT の `common_name`）。カンマ区切り。未設定または空なら `grok-bot-api` だけ。値を書くとその一覧に置き換わる。Vars でも Secret でもよい |
+| `CF_ACCESS_ALLOWED_CLIENT_IDS` | いいえ | Service Token の Client ID（`common_name` または `CF-Access-Client-Id`）。カンマ区切り。未設定または空なら Client ID では通さない。Vars でも Secret でもよい。**Client Secret は入れない** |
 | `PREDICT_SECRET` | `/run`・`/kick`・`/seed`・`/concurrency` 用（代替） | 自分で決めた共有秘密。Cloudflare からは発行されない。CLI では `Authorization: Bearer` に付ける |
 | `NOTIFY_EMAIL` | 通知用 | 馬柱 URL エラーの通知先。**Email Routing で Verify 済みの Destination address**。`wrangler.jsonc` の `vars` に定義（ダッシュボードと同期） |
 | `NOTIFY_FROM` | いいえ | 送信元。`koumeinowana.info` 上のアドレス。`wrangler.jsonc` の vars 既定は `noreply@koumeinowana.info` |
 
-`/run`・`/kick`・`/verify`・`/seed`・`/concurrency` は `CF_ACCESS_*` か `PREDICT_SECRET` の少なくとも一方が無いと `503` です。インデックス `/` と `/baba`・`/baba/latest` は認証しません。
+`/run`・`/kick`・`/verify`・`/seed`・`/concurrency` は `CF_ACCESS_TEAM_DOMAIN` と `CF_ACCESS_AUD`、または `PREDICT_SECRET` の少なくとも一方が無いと `503` です。インデックス `/` と `/baba`・`/baba/latest` は認証しません。
+
+Service Token（トークン名の既定は `grok-bot-api`）の JWT には email がありません。Worker は署名・AUD・有効期限・issuer を検証したあと、`common_name`（トークン名、または Client ID）か `sub` が許可リストと一致するときだけ通します。未許可の `common_name` は `401` です。呼び出し側が Access に出すのは `CF-Access-Client-Id` と `CF-Access-Client-Secret` で、Worker が見る JWT は Access が付ける `Cf-Access-Jwt-Assertion` です。Client Secret はこのリポジトリにも Worker の変数にも書きません。
 
 チェックサムの加算定数（seed）は Workers KV（バインディング `CHECKSUM_SEED`）に保持します。同じ名前空間のキー `dify_concurrency` に、Dify へ同時投入するレース数 N も置きます（未設定なら 3。変更は `/concurrency`）。チェックサム seed の未設定時の初期値は `0x4B`（2026 年の定数）です。`formulaVersion` が 2 でない古いレコードは、共通キーでも場ごとのキーでも無視します。場・年・回次の上書き `checksum_seed:{場コード}:{年}:{回次}`（例: `checksum_seed:04:2026:04`）がある開催だけ、共通キーの代わりにその値を使います。上書きが無い間の URL は、共通キーだけのときと同じです。`/seed` は共通キーを上書きしません。名前空間の表示名が違っていても、`wrangler.jsonc` の `binding` が `CHECKSUM_SEED` なら Worker から使えます。
 
@@ -523,11 +527,23 @@ npx wrangler secret put CF_ACCESS_TEAM_DOMAIN
 npx wrangler secret put CF_ACCESS_AUD
 # パスごとに AUD が違う場合はカンマ区切り: <run-aud>,<kick-aud>,<seed-aud>,<concurrency-aud>
 npx wrangler secret put CF_ACCESS_ALLOWED_EMAIL
+# 任意。未設定ならトークン名 grok-bot-api だけを許可する
+# npx wrangler secret put CF_ACCESS_ALLOWED_SERVICE_TOKENS
+# 任意。common_name が Client ID のときだけ。Client Secret は入れない
+# npx wrangler secret put CF_ACCESS_ALLOWED_CLIENT_IDS
 ```
 
-ブラウザで `https://jra-dify-pipeline.hdsk.workers.dev/kick`（またはクエリ無しの `/run`）を開くと Cloudflare のログイン画面になります。Worker は `Cf-Access-Jwt-Assertion` を検証します。
+ブラウザで `https://jra-dify-pipeline.hdsk.workers.dev/kick`（またはクエリ無しの `/run`）を開くと Cloudflare のログイン画面になります。Worker は `Cf-Access-Jwt-Assertion` の署名と AUD を検証し、許可した email なら通します。
 
-Access を通したあとの `curl` には [Service Token](https://developers.cloudflare.com/cloudflare-one/identity/service-tokens/) か、下の `PREDICT_SECRET` を使います。
+Access を通したあとの `curl` には [Service Token](https://developers.cloudflare.com/cloudflare-one/identity/service-tokens/) か、下の `PREDICT_SECRET` を使います。Service Token は email が無いので、検証済み JWT の `common_name` がトークン名（既定 `grok-bot-api`）または `CF_ACCESS_ALLOWED_CLIENT_IDS` の Client ID と一致する必要があります。一致しない `common_name` は Worker が `401` を返します。
+
+```bash
+curl -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
+  -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
+  "https://jra-dify-pipeline.hdsk.workers.dev/run?date=2026-09-12&venue=06&race=1"
+```
+
+`$CF_ACCESS_CLIENT_ID` と `$CF_ACCESS_CLIENT_SECRET` は手元の環境変数です。Secret の値はリポジトリに書きません。Access がリクエストに `Cf-Access-Jwt-Assertion` を付け、Worker はそれを検証します。
 
 ### PREDICT_SECRET（CLI・Access の代替）
 
