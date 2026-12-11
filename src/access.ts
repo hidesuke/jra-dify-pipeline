@@ -14,6 +14,17 @@ export interface PredictAuthEnv {
    * Client Secret は入れない。
    */
   CF_ACCESS_ALLOWED_CLIENT_IDS?: string;
+  /**
+   * `/stats/jockey-trainer` の GET/HEAD だけに使う読み取り専用 Service Token 名（JWT の common_name）。
+   * カンマ区切り。未設定または空なら誰も読み取り専用では通さない。
+   * フル権限の既定名（grok-bot-api）にはフォールバックしない。Client Secret は入れない。
+   */
+  CF_ACCESS_STATS_READ_SERVICE_TOKENS?: string;
+  /**
+   * `/stats/jockey-trainer` の GET/HEAD だけに使う読み取り専用 Service Token の Client ID。
+   * カンマ区切り。未設定または空なら Client ID では通さない。Client Secret は入れない。
+   */
+  CF_ACCESS_STATS_READ_CLIENT_IDS?: string;
   PREDICT_SECRET?: string;
 }
 
@@ -31,7 +42,7 @@ type RuntimeAccessIdentity = {
   [key: string]: unknown;
 };
 
-type AccessExecutionContext = {
+export type AccessExecutionContext = {
   access?: {
     getIdentity?: () => Promise<RuntimeAccessIdentity | undefined>;
   };
@@ -78,6 +89,19 @@ export function configuredServiceTokenNames(env: PredictAuthEnv): string[] {
 /** 未設定・空は空リスト。Client ID を設定するまで Client ID では一致させない。 */
 export function configuredAccessClientIds(env: PredictAuthEnv): string[] {
   return splitList(env.CF_ACCESS_ALLOWED_CLIENT_IDS);
+}
+
+/**
+ * 成績 GET 用。未設定・空・空白だけは空リスト。
+ * フル権限と違い、空でも既定のトークン名は足さない。
+ */
+export function configuredStatsReadServiceTokens(env: PredictAuthEnv): string[] {
+  return splitList(env.CF_ACCESS_STATS_READ_SERVICE_TOKENS);
+}
+
+/** 成績 GET 用の Client ID。未設定・空は空リスト。 */
+export function configuredStatsReadClientIds(env: PredictAuthEnv): string[] {
+  return splitList(env.CF_ACCESS_STATS_READ_CLIENT_IDS);
 }
 
 function listHas(value: string, list: string[], foldCase: boolean): boolean {
@@ -213,11 +237,12 @@ export function predictAuthConfigured(env: PredictAuthEnv): boolean {
 }
 
 /**
- * `/run`・`/kick`・`/verify`・`/seed`・`/concurrency` を通してよければ null。拒否なら Response。
+ * `/run`・`/kick`・`/verify`・`/seed`・`/concurrency` と `POST /stats/jockey-trainer` を通してよければ null。拒否なら Response。
  * Access 未設定のまま公開しない。
  * email が許可されていれば従来どおり通す。email が無い Service Token は、
  * 署名・AUD・有効期限・issuer を検証した JWT の common_name（トークン名または Client ID）が
- * 許可リストと一致するときだけ通す。
+ * フル権限の許可リストと一致するときだけ通す。
+ * `CF_ACCESS_STATS_READ_*` はここでは見ない。読み取り専用トークンは通さない。
  */
 export async function authorizePredict(
   req: Request,
@@ -266,4 +291,101 @@ export async function authorizePredict(
     status: 401,
     headers: { "WWW-Authenticate": "Bearer" }
   });
+}
+
+/** 読み取り専用リスト（トークン名は大文字小文字を無視、Client ID は区別する）。 */
+function statsReadClaimAllowed(claim: string | undefined, env: PredictAuthEnv): boolean {
+  const value = claim?.trim();
+  if (!value) return false;
+  if (listHas(value, configuredStatsReadServiceTokens(env), true)) return true;
+  return listHas(value, configuredStatsReadClientIds(env), false);
+}
+
+/**
+ * common_name がある JWT はクレームだけで判断する。
+ * 未許可の名前を CF-Access-Client-Id ヘッダーでは覆さない（フル権限と同じ）。
+ */
+function statsReadHeaderAllowed(req: Request, identity: AccessJwtIdentity, env: PredictAuthEnv): boolean {
+  if (identity.commonName?.trim()) return false;
+  const headerId = req.headers.get("CF-Access-Client-Id")?.trim() ?? "";
+  if (!headerId) return false;
+  return listHas(headerId, configuredStatsReadClientIds(env), false);
+}
+
+/** email 付き JWT はユーザー認可なので、読み取り専用サービストークンとしては扱わない。 */
+function statsReadIdentityAllowed(identity: AccessJwtIdentity, req: Request, env: PredictAuthEnv): boolean {
+  if (identity.email) return false;
+  const commonName = identity.commonName?.trim() ?? "";
+  if (commonName) return statsReadClaimAllowed(commonName, env);
+  if (statsReadClaimAllowed(identity.sub, env)) return true;
+  return statsReadHeaderAllowed(req, identity, env);
+}
+
+async function runtimeStatsReadAllowed(
+  env: PredictAuthEnv,
+  ctx: AccessExecutionContext
+): Promise<boolean> {
+  try {
+    const runtime = await ctx.access?.getIdentity?.();
+    if (!runtime || runtime.email) return false;
+    const commonName = stringClaim(runtime, "common_name")?.trim() ?? "";
+    if (commonName) return statsReadClaimAllowed(commonName, env);
+    return statsReadClaimAllowed(stringClaim(runtime, "sub"), env);
+  } catch {
+    return false;
+  }
+}
+
+/** 提示された資格情報が読み取り専用リストに一致する検証済み Service Token なら true。 */
+async function presentedStatsReadToken(
+  req: Request,
+  env: PredictAuthEnv,
+  ctx: AccessExecutionContext
+): Promise<boolean> {
+  if (await runtimeStatsReadAllowed(env, ctx)) return true;
+  const jwt = getAccessJwt(req);
+  if (!jwt || !env.CF_ACCESS_TEAM_DOMAIN?.trim() || configuredAccessAuds(env).length === 0) return false;
+  try {
+    const identity = await verifyAccessJwt(jwt, env);
+    return Boolean(identity && statsReadIdentityAllowed(identity, req, env));
+  } catch {
+    return false;
+  }
+}
+
+function statsReadForbidden(): Response {
+  return new Response("読み取り専用トークンではこの操作はできません\n", {
+    status: 403,
+    headers: { "Content-Type": "text/plain; charset=utf-8" }
+  });
+}
+
+/**
+ * `GET` / `HEAD /stats/jockey-trainer` 用。
+ * フル権限（authorizePredict）か、読み取り専用 Service Token なら null。
+ */
+export async function authorizeStatsRead(
+  req: Request,
+  env: PredictAuthEnv,
+  ctx: AccessExecutionContext
+): Promise<Response | null> {
+  const denied = await authorizePredict(req, env, ctx);
+  if (denied === null) return null;
+  if (denied.status === 401 && (await presentedStatsReadToken(req, env, ctx))) return null;
+  return denied;
+}
+
+/**
+ * `POST /stats/jockey-trainer` 用。フル権限だけ通す。
+ * 読み取り専用トークンだけが一致したときは 403。それ以外は authorizePredict の応答（401 / 503）。
+ */
+export async function authorizeStatsWrite(
+  req: Request,
+  env: PredictAuthEnv,
+  ctx: AccessExecutionContext
+): Promise<Response | null> {
+  const denied = await authorizePredict(req, env, ctx);
+  if (denied === null) return null;
+  if (denied.status === 401 && (await presentedStatsReadToken(req, env, ctx))) return statsReadForbidden();
+  return denied;
 }

@@ -1,4 +1,5 @@
 import { authorizePredict } from "./access.ts";
+import { handleJockeyTrainerStats } from "./stats.ts";
 import { getSchedulesForDate, type ScheduleItem } from "./schedules/index.ts";
 import {
   fetchBabaAndCourse,
@@ -55,6 +56,16 @@ export interface Env {
   CF_ACCESS_ALLOWED_SERVICE_TOKENS?: string;
   /** Service Token の Client ID。未設定なら Client ID では通さない。Client Secret は入れない */
   CF_ACCESS_ALLOWED_CLIENT_IDS?: string;
+  /**
+   * `/stats/jockey-trainer` の GET/HEAD 用。読み取り専用 Service Token 名。
+   * 未設定なら誰も読み取り専用では通さない。フル権限の既定名にはフォールバックしない。Client Secret は入れない
+   */
+  CF_ACCESS_STATS_READ_SERVICE_TOKENS?: string;
+  /**
+   * `/stats/jockey-trainer` の GET/HEAD 用。読み取り専用 Service Token の Client ID。
+   * 未設定なら Client ID では通さない。Client Secret は入れない
+   */
+  CF_ACCESS_STATS_READ_CLIENT_IDS?: string;
   PREDICT_SECRET?: string;
   /** Cloudflare Email Service（send_email バインディング） */
   EMAIL?: import("./notify").SendEmailBinding;
@@ -392,6 +403,10 @@ async function handleFetch(req: Request, env: Env, ctx: ExecutionContext): Promi
     const denied = await authorizePredict(req, env, ctx);
     if (denied) return denied;
     return handleConcurrencyRequest(req, env.CHECKSUM_SEED);
+  }
+
+  if (path === "/stats/jockey-trainer") {
+    return handleJockeyTrainerStats(req, env, ctx);
   }
 
   if (path === "/baba/latest") {

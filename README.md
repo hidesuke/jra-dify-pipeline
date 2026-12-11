@@ -15,6 +15,8 @@ Cron（金・土 16:45 JST） ─┐
 GET|POST /run（認証必須） ─┴─→ KV の seed で URL 生成 → 各場1R検証 → jra-race-queue → Dify（同時 N 件、既定 3）
 GET|POST /kick（フォーム）─┘                         └─ エラーページならメール（/seed リンク）＋その場をスキップ
 GET|POST|PUT /concurrency（認証必須） → KV の N を読む／書く（次のバッチから。デプロイ不要）
+GET|HEAD /stats/jockey-trainer（認証必須。読み取り専用トークン可） → KV の騎手・調教師成績 JSON
+POST /stats/jockey-trainer（フル権限のみ） → 同じキーへ保存
 
 GET /            → 馬柱 URL の一覧のみ（キュー投入も予想もしない）
 GET /kick        → 今週の開催から日付・場・レースを選んで投入する画面（Access 必須・スマホ向け）
@@ -35,6 +37,8 @@ GET /seed        → 失敗した場の正しい 1R URL を入れて、その場
 | `GET /baba` | 馬場データの確認用ダンプ（全計測）。認証なし。キュー投入なし |
 | `GET /robots.txt` | クローラ向けに `Disallow: /`（主要 AI ボット UA も明示）。索引・学習クローラ向けの最低限対策 |
 | `GET /concurrency` または `POST /concurrency`・`PUT /concurrency` | Dify へ同時に投げるレース数 N を読む／書く。認証は `/run` と同じ。未設定なら 3。1〜10 の整数。保存先は KV。次の Queue バッチから反映され、デプロイは不要 |
+| `GET /stats/jockey-trainer` または `HEAD` | 騎手・調教師の直近成績 JSON。認証必須。フル権限に加え、読み取り専用 Service Token も通す。未登録は `404` |
+| `POST /stats/jockey-trainer` | 成績 JSON を KV に保存する。フル権限のみ。読み取り専用トークンは `403` |
 | `queue` | Queue consumer。バッチの先頭 N 件だけ Dify へ並列に streaming POST する。余りは試行回数を増やさずにキューへ戻す。`workflow_finished`(succeeded) で成功。タイムアウト／切断は ack（リトライなし）。他エラーは最大 3 回リトライし、尽きるとメール通知 |
 
 公開応答には `X-Robots-Tag: noindex, nofollow, noarchive` を付けます。HTML には同内容の `<meta name="robots">` もあります。`/baba/latest` など **意図した API 呼び出しは塞ぎません**（robots を無視しない正規クローラ向け）。
@@ -84,7 +88,7 @@ npm install
 | `npm run dev` | ローカル開発（`wrangler dev`） |
 | `npm run deploy` | 手元から Cloudflare へデプロイ（普段は `main` へのマージで自動） |
 | `npm run tail` | 本番ログを購読 |
-| `npm test` | 1R 検証、シード逆算、scheduled の翌日投入、Dify 同時実行数、Access 認証などのローカルテスト |
+| `npm test` | 1R 検証、シード逆算、scheduled の翌日投入、Dify 同時実行数、Access 認証、騎手・調教師成績などのローカルテスト |
 | `npm run cf-typegen` | Worker の型定義を生成 |
 
 その他の Wrangler サブコマンド（login / queues / secret など）は `npx wrangler` で実行します。
@@ -97,20 +101,22 @@ npm install
 | `DIFY_API_URL` | はい | Workflow 実行エンドポイント。`https://api.dify.ai/v1/workflows/run` |
 | `PREFIX_CODE` | いいえ | JRA CNAME の接頭辞。未設定時は `pw01dde01` |
 | `PUBLIC_BASE_URL` | いいえ | 失敗メールに載せる Worker の origin。既定は `https://jra-dify-pipeline.hdsk.workers.dev` |
-| `CF_ACCESS_TEAM_DOMAIN` | `/run`・`/kick`・`/seed`・`/concurrency` 用 | Zero Trust のチーム URL。例: `https://<team>.cloudflareaccess.com` |
-| `CF_ACCESS_AUD` | `/run`・`/kick`・`/seed`・`/concurrency` 用 | Access アプリケーションの Audience（AUD）タグ。パスごとにアプリが分かれる場合はカンマ区切り |
+| `CF_ACCESS_TEAM_DOMAIN` | `/run`・`/kick`・`/seed`・`/concurrency`・`/stats/jockey-trainer` 用 | Zero Trust のチーム URL。例: `https://<team>.cloudflareaccess.com` |
+| `CF_ACCESS_AUD` | 同上 | Access アプリケーションの Audience（AUD）タグ。パスごとにアプリが分かれる場合はカンマ区切り |
 | `CF_ACCESS_ALLOWED_EMAIL` | いいえ | 許可するメール。未設定なら Access を通ったユーザーなら可。通知先のフォールバックにも使う |
-| `CF_ACCESS_ALLOWED_SERVICE_TOKENS` | いいえ | Service Token の名前（JWT の `common_name`）。カンマ区切り。未設定または空なら `grok-bot-api` だけ。値を書くとその一覧に置き換わる。Vars でも Secret でもよい |
-| `CF_ACCESS_ALLOWED_CLIENT_IDS` | いいえ | Service Token の Client ID（`common_name` または `CF-Access-Client-Id`）。カンマ区切り。未設定または空なら Client ID では通さない。Vars でも Secret でもよい。**Client Secret は入れない** |
-| `PREDICT_SECRET` | `/run`・`/kick`・`/seed`・`/concurrency` 用（代替） | 自分で決めた共有秘密。Cloudflare からは発行されない。CLI では `Authorization: Bearer` に付ける |
+| `CF_ACCESS_ALLOWED_SERVICE_TOKENS` | いいえ | フル権限の Service Token 名（JWT の `common_name`）。カンマ区切り。未設定または空なら `grok-bot-api` だけ。値を書くとその一覧に置き換わる。Vars でも Secret でもよい |
+| `CF_ACCESS_ALLOWED_CLIENT_IDS` | いいえ | フル権限の Service Token の Client ID（`common_name` または `CF-Access-Client-Id`）。カンマ区切り。未設定または空なら Client ID では通さない。Vars でも Secret でもよい。**Client Secret は入れない** |
+| `CF_ACCESS_STATS_READ_SERVICE_TOKENS` | いいえ | `GET`/`HEAD /stats/jockey-trainer` だけの読み取り専用 Service Token 名。カンマ区切り。未設定または空なら誰も読み取り専用では通さない（`grok-bot-api` にはフォールバックしない）。ここに書いた名前をフル権限のリストにも入れると、そのトークンはフル権限になる |
+| `CF_ACCESS_STATS_READ_CLIENT_IDS` | いいえ | 読み取り専用 Service Token の Client ID。カンマ区切り。未設定または空なら Client ID では通さない。**Client Secret は入れない** |
+| `PREDICT_SECRET` | `/run`・`/kick`・`/seed`・`/concurrency`・`POST /stats/jockey-trainer` 用（代替） | 自分で決めた共有秘密。Cloudflare からは発行されない。CLI では `Authorization: Bearer` に付ける |
 | `NOTIFY_EMAIL` | 通知用 | 馬柱 URL エラーの通知先。**Email Routing で Verify 済みの Destination address**。`wrangler.jsonc` の `vars` に定義（ダッシュボードと同期） |
 | `NOTIFY_FROM` | いいえ | 送信元。`koumeinowana.info` 上のアドレス。`wrangler.jsonc` の vars 既定は `noreply@koumeinowana.info` |
 
-`/run`・`/kick`・`/verify`・`/seed`・`/concurrency` は `CF_ACCESS_TEAM_DOMAIN` と `CF_ACCESS_AUD`、または `PREDICT_SECRET` の少なくとも一方が無いと `503` です。インデックス `/` と `/baba`・`/baba/latest` は認証しません。
+`/run`・`/kick`・`/verify`・`/seed`・`/concurrency`・`/stats/jockey-trainer` は `CF_ACCESS_TEAM_DOMAIN` と `CF_ACCESS_AUD`、または `PREDICT_SECRET` の少なくとも一方が無いと `503` です。インデックス `/` と `/baba`・`/baba/latest` は認証しません。読み取り専用トークン（`CF_ACCESS_STATS_READ_*`）が通るのは `GET`/`HEAD /stats/jockey-trainer` だけです。
 
 Service Token（トークン名の既定は `grok-bot-api`）の JWT には email がありません。Worker は署名・AUD・有効期限・issuer を検証したあと、`common_name`（トークン名、または Client ID）か `sub` が許可リストと一致するときだけ通します。未許可の `common_name` は `401` です。呼び出し側が Access に出すのは `CF-Access-Client-Id` と `CF-Access-Client-Secret` で、Worker が見る JWT は Access が付ける `Cf-Access-Jwt-Assertion` です。Client Secret はこのリポジトリにも Worker の変数にも書きません。
 
-チェックサムの加算定数（seed）は Workers KV（バインディング `CHECKSUM_SEED`）に保持します。同じ名前空間のキー `dify_concurrency` に、Dify へ同時投入するレース数 N も置きます（未設定なら 3。変更は `/concurrency`）。チェックサム seed の未設定時の初期値は `0x4B`（2026 年の定数）です。`formulaVersion` が 2 でない古いレコードは、共通キーでも場ごとのキーでも無視します。場・年・回次の上書き `checksum_seed:{場コード}:{年}:{回次}`（例: `checksum_seed:04:2026:04`）がある開催だけ、共通キーの代わりにその値を使います。上書きが無い間の URL は、共通キーだけのときと同じです。`/seed` は共通キーを上書きしません。名前空間の表示名が違っていても、`wrangler.jsonc` の `binding` が `CHECKSUM_SEED` なら Worker から使えます。
+チェックサムの加算定数（seed）は Workers KV（バインディング `CHECKSUM_SEED`）に保持します。同じ名前空間のキー `dify_concurrency` に、Dify へ同時投入するレース数 N も置きます（未設定なら 3。変更は `/concurrency`）。騎手・調教師の成績は同じ名前空間の `stats:jockey_trainer:v1` です（`checksum_seed:` では始まらないので、場ごとの seed 一覧には出ません）。チェックサム seed の未設定時の初期値は `0x4B`（2026 年の定数）です。`formulaVersion` が 2 でない古いレコードは、共通キーでも場ごとのキーでも無視します。場・年・回次の上書き `checksum_seed:{場コード}:{年}:{回次}`（例: `checksum_seed:04:2026:04`）がある開催だけ、共通キーの代わりにその値を使います。上書きが無い間の URL は、共通キーだけのときと同じです。`/seed` は共通キーを上書きしません。名前空間の表示名が違っていても、`wrangler.jsonc` の `binding` が `CHECKSUM_SEED` なら Worker から使えます。
 
 メール送信は Cloudflare Email Service の `send_email` バインディング（`EMAIL`）を使います。Resend 等の外部 API キーは不要です。検証済み Destination 宛てのみ（自分宛通知）なので Workers Free でも利用できます。
 
@@ -510,13 +516,13 @@ npx wrangler rollback 9c7ed61e-7b69-4b72-af2b-f9572ddf33b1
 
 ### Cloudflare Access（ブラウザ・無料枠）
 
-Zero Trust の **Free**（50 ユーザーまで）で、ホストの **パス `/run`・`/kick`・`/seed`・`/concurrency`** を保護できます。`workers.dev` も対象にできます。Worker 全体の Access は付けないでください。`/` や `/baba/latest` までログイン必須になります。
+Zero Trust の **Free**（50 ユーザーまで）で、ホストの **パス `/run`・`/kick`・`/seed`・`/concurrency`・`/stats/jockey-trainer`** を保護できます。`workers.dev` も対象にできます。Worker 全体の Access は付けないでください。`/` や `/baba/latest` までログイン必須になります。
 
-`/run` 用のアプリに加え、同じポリシーで **パス `kick`** と **パス `seed`** のセルフホストアプリを追加します（AUD が別になるため）。`/kick` をまだ足していない間は、ブラウザで `/run` を開けば同じフォームが出ます。`/concurrency` を Service Token だけで叩くときは、パス `concurrency` のアプリも足します。curl が `Authorization: Bearer` に `PREDICT_SECRET` を付ける場合は、そのアプリが無くても Worker が受け付けます。
+`/run` 用のアプリに加え、同じポリシーで **パス `kick`** と **パス `seed`** のセルフホストアプリを追加します（AUD が別になるため）。`/kick` をまだ足していない間は、ブラウザで `/run` を開けば同じフォームが出ます。`/concurrency` を Service Token だけで叩くときは、パス `concurrency` のアプリも足します。Dify から成績を読むときは、パス `stats/jockey-trainer` のアプリを足します。curl が `Authorization: Bearer` に `PREDICT_SECRET` を付ける場合は、そのアプリが無くても Worker が受け付けます。Access がパスを先に止めているときは、Access を通る資格情報も要ります。
 
 1. [Zero Trust](https://one.dash.cloudflare.com/) → Access → Applications → アプリケーションを追加
 2. **セルフホストとプライベート** → **パブリックDNS**（プライベート宛先や Workers 全体保護は選ばない）
-3. サブドメイン: `jra-dify-pipeline`、ドメイン: `hdsk.workers.dev`、パス: `run`（同様にパス `kick` と `seed`。Service Token で `/concurrency` を使うならパス `concurrency` も）
+3. サブドメイン: `jra-dify-pipeline`、ドメイン: `hdsk.workers.dev`、パス: `run`（同様にパス `kick` と `seed`。Service Token で `/concurrency` を使うならパス `concurrency`、成績 JSON を配るならパス `stats/jockey-trainer` も）
 4. ポリシー: Action Allow、Include → **Emails** に自分のメール
 5. App Launcher / Cloudflare One Client 認証 / クライアントレスアクセスはオフ
 6. 発行された **Application Audience (AUD) Tag** と、Settings の **Team domain**（`https://<team>.cloudflareaccess.com`）を控える
@@ -525,12 +531,15 @@ Zero Trust の **Free**（50 ユーザーまで）で、ホストの **パス `/
 ```bash
 npx wrangler secret put CF_ACCESS_TEAM_DOMAIN
 npx wrangler secret put CF_ACCESS_AUD
-# パスごとに AUD が違う場合はカンマ区切り: <run-aud>,<kick-aud>,<seed-aud>,<concurrency-aud>
+# パスごとに AUD が違う場合はカンマ区切り: <run-aud>,<kick-aud>,<seed-aud>,<concurrency-aud>,<stats-aud>
 npx wrangler secret put CF_ACCESS_ALLOWED_EMAIL
-# 任意。未設定ならトークン名 grok-bot-api だけを許可する
+# 任意。未設定ならトークン名 grok-bot-api だけを許可する（フル権限）
 # npx wrangler secret put CF_ACCESS_ALLOWED_SERVICE_TOKENS
 # 任意。common_name が Client ID のときだけ。Client Secret は入れない
 # npx wrangler secret put CF_ACCESS_ALLOWED_CLIENT_IDS
+# 任意。成績の GET/HEAD 専用。空なら誰も読み取り専用では通さない。Client Secret は入れない
+# npx wrangler secret put CF_ACCESS_STATS_READ_SERVICE_TOKENS
+# npx wrangler secret put CF_ACCESS_STATS_READ_CLIENT_IDS
 ```
 
 ブラウザで `https://jra-dify-pipeline.hdsk.workers.dev/kick`（またはクエリ無しの `/run`）を開くと Cloudflare のログイン画面になります。Worker は `Cf-Access-Jwt-Assertion` の署名と AUD を検証し、許可した email なら通します。
@@ -544,6 +553,8 @@ curl -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
 ```
 
 `$CF_ACCESS_CLIENT_ID` と `$CF_ACCESS_CLIENT_SECRET` は手元の環境変数です。Secret の値はリポジトリに書きません。Access がリクエストに `Cf-Access-Jwt-Assertion` を付け、Worker はそれを検証します。
+
+成績を Dify から読むだけの Service Token は、フル権限のリストには入れません。トークン名を `CF_ACCESS_STATS_READ_SERVICE_TOKENS` に、Client ID を使うなら `CF_ACCESS_STATS_READ_CLIENT_IDS` に書きます。Access アプリ（パス `stats/jockey-trainer`）のポリシーには、その読み取り専用トークンと、更新に使うフル権限（メールまたは既存の Service Token）の両方を Allow します。Worker は読み取り専用トークンの `POST` を `403` で拒否します。手順の詳細は「騎手・調教師の直近成績」を参照してください。
 
 ### PREDICT_SECRET（CLI・Access の代替）
 
@@ -636,6 +647,8 @@ curl -H "Authorization: Bearer local-dev-secret" \
 curl -H "Authorization: Bearer local-dev-secret" \
   -d "concurrency=4" \
   "http://localhost:8787/concurrency"
+curl -H "Authorization: Bearer local-dev-secret" \
+  "http://localhost:8787/stats/jockey-trainer"
 ```
 
 ローカルで Cron 相当（`scheduled`）を試す場合は、公式の [ローカル Cron テスト](https://developers.cloudflare.com/workers/configuration/cron-triggers/#test-cron-triggers-locally) どおり次を叩きます。対象日は JST の翌日です。金・土 16:45 JST の発火でも同じです。
@@ -645,6 +658,153 @@ curl "http://localhost:8787/cdn-cgi/local/scheduled"
 ```
 
 `wrangler dev` 実行中にターミナルで `s` を押しても scheduled を発火できます。
+
+## 騎手・調教師の直近成績
+
+`GET` / `HEAD /stats/jockey-trainer` は、騎手と調教師の直近成績 JSON を返します。Dify の HTTP リクエストツールから読む想定です。`POST` は同じ JSON を Workers KV（バインディング `CHECKSUM_SEED`）へ保存します。予想の実行や Queue には触れません。
+
+| キー | 内容 |
+| --- | --- |
+| `stats:jockey_trainer:v1` | 現在の JSON |
+| `stats:jockey_trainer:v1:prev` | 直前に保存していた JSON。初回の保存では作らない |
+
+どちらも `checksum_seed:` では始まらないので、`/seed` が場ごとの seed を list する処理には出ません。`dify_concurrency` とも別キーです。
+
+### 認証
+
+| メソッド | 誰が通るか |
+| --- | --- |
+| `GET` / `HEAD` | フル権限（`/run` と同じ Access のメール、フル権限 Service Token、または `PREDICT_SECRET`）**または** 読み取り専用 Service Token |
+| `POST` | フル権限だけ。読み取り専用トークンは `403` |
+| それ以外 | `405`（`Allow: GET, HEAD, POST`）。認証の前に返す |
+
+読み取り専用トークンは、検証済み JWT の `common_name`（トークン名は大文字小文字を無視、Client ID は区別する）、`common_name` が無いときの `sub`、または `common_name` が無いときの `CF-Access-Client-Id` が `CF_ACCESS_STATS_READ_*` と一致するときだけです。email がある JWT はユーザー認可なので、読み取り専用リストでは通しません。このリストは空が既定で、フル権限の既定名 `grok-bot-api` は自動では入りません。
+
+読み取り専用トークンを `CF_ACCESS_ALLOWED_SERVICE_TOKENS` や `CF_ACCESS_ALLOWED_CLIENT_IDS` にも書くと、`/run` や `POST` を含むフル権限になります。Dify 用のトークンは読み取り専用リストだけにしてください。Client Secret は Worker の変数に入れません。
+
+Access 側の設定:
+
+1. Service Token を読み取り専用として 1 つ作る（既存のフル権限トークンとは別）
+2. セルフホストアプリのパス `stats/jockey-trainer` を追加する。ポリシーの Include には、この読み取り専用トークンと、更新に使うフル権限（メールまたは既存の Service Token）を入れる
+3. AUD が既存と違うときは `CF_ACCESS_AUD` にカンマ区切りで足す
+4. トークン名を `CF_ACCESS_STATS_READ_SERVICE_TOKENS` に入れる。JWT の `common_name` が Client ID のときは `CF_ACCESS_STATS_READ_CLIENT_IDS` も入れる
+
+```bash
+npx wrangler secret put CF_ACCESS_STATS_READ_SERVICE_TOKENS
+# common_name が Client ID のときだけ。Client Secret は入れない
+npx wrangler secret put CF_ACCESS_STATS_READ_CLIENT_IDS
+```
+
+Dify や curl が Access に出すヘッダーは次のとおりです。値は手元の環境変数に置き、リポジトリや Worker の変数には書きません。
+
+```bash
+curl -H "CF-Access-Client-Id: $CF_ACCESS_STATS_READ_CLIENT_ID" \
+  -H "CF-Access-Client-Secret: $CF_ACCESS_STATS_READ_CLIENT_SECRET" \
+  "https://jra-dify-pipeline.hdsk.workers.dev/stats/jockey-trainer"
+```
+
+Access が `Cf-Access-Jwt-Assertion` を付け、Worker が署名・AUD・有効期限・issuer と読み取り専用リストを確認します。更新はフル権限で送ります。
+
+```bash
+curl -H "Authorization: Bearer $PREDICT_SECRET" \
+  -H "Content-Type: application/json" \
+  --data-binary @stats.json \
+  "https://jra-dify-pipeline.hdsk.workers.dev/stats/jockey-trainer"
+```
+
+Access アプリがこのパスを先に止める構成では、`PREDICT_SECRET` だけでは Access を通れません。フル権限の Service Token を Access ポリシーに入れたうえで、Worker 側のフル権限リストにもそのトークンを入れます。
+
+### `GET` / `HEAD`
+
+未登録は `404` で `{"error":"not_found"}` です。保存値が JSON として壊れている、またはオブジェクトでないときは `502` です。`200` の本文は保存した JSON そのものです。
+
+`200` のヘッダー:
+
+| ヘッダー | 値 |
+| --- | --- |
+| `Content-Type` | `application/json; charset=utf-8` |
+| `Cache-Control` | `private, max-age=300` |
+| `X-Stats-Updated-At` | 保存 JSON の `updated_at` |
+| `X-Robots-Tag` | `noindex, nofollow, noarchive`（他の応答と同じ） |
+
+`HEAD` は同じステータスとヘッダーで、本文はありません。KV がバインドされていないときは `503` です。
+
+### `POST`
+
+`Content-Type` が `application/json`（`charset` 付き可）でないときは `415` です。ボディは 256KB までで、超えると `413` です。JSON として読めない、または次の条件を満たさないときは `400` と日本語の `message` です。保存済みの `updated_at` より古い時刻は `409` です。`?force=1` のときだけ上書きします（`force=true` では上書きしません）。時刻の比較は文字列ではなく、タイムゾーンを解釈した瞬間です。
+
+成功時は `200` です。
+
+```json
+{"ok":true,"bytes":12345,"jockeys":120,"trainers":150,"updated_at":"2026-12-01T00:00:00.000Z","previous_updated_at":null}
+```
+
+`bytes` は保存した UTF-8 のバイト数、`jockeys` と `trainers` は件数です。`previous_updated_at` は直前のドキュメントに文字列の `updated_at` があったときだけその値で、無いときは `null` です。
+
+### JSON
+
+| フィールド | 条件 |
+| --- | --- |
+| `schema_version` | `1` |
+| `updated_at` | タイムゾーン付き ISO8601（`Z` または `±HH:MM`）。現在時刻の 24 時間より先は不可 |
+| `data_through` | 実在する `YYYY-MM-DD`。UTC のその日 00:00 が、現在時刻の 24 時間より先は不可 |
+| `source` | 空白以外の文字を含む文字列 |
+| `window.days` | 正の整数 |
+| `window.min_starts` | 1 以上の整数 |
+| `window.scope` | 空白以外の文字を含む文字列 |
+| `shrinkage_k` | 0 より大きい数 |
+| `prior_place_rate` | 0 以上 1 以下 |
+| `tier_thresholds.high` / `low` | どちらも 0 以上 1 以下、かつ `low < high` |
+| `jockeys` | 100 件以上 400 件以下のオブジェクト。空のキー（空白だけも含む）は不可 |
+| `trainers` | 100 件以上 500 件以下のオブジェクト。空のキーは不可 |
+
+各エントリ:
+
+| フィールド | 条件 |
+| --- | --- |
+| `name` | 空白以外の文字を含む文字列 |
+| `starts` | `window.min_starts` 以上の整数 |
+| `top3` | 0 以上 `starts` 以下の整数 |
+| `place_rate` | 0 以上 1 以下 |
+| `shrunk_rate` | 0 以上 1 以下。かつ `(top3 + shrinkage_k * prior_place_rate) / (starts + shrinkage_k)` との差が 0.001 以内 |
+| `tier` | `"high"`、`"mid"`、`"low"` のいずれか |
+
+記載のないフィールドはそのまま保存し、`GET` で返します。`tier` が閾値と一致するかは見ません。
+
+形の例です。この件数のままでは `POST` できません。`jockeys` は 100〜400 件、`trainers` は 100〜500 件にしてください。下の 1 件は `shrinkage_k = 10`、`prior_place_rate = 0.3` のときの計算例です。
+
+```json
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-01T00:00:00Z",
+  "data_through": "2026-11-30",
+  "source": "集計ジョブ",
+  "window": { "days": 365, "min_starts": 10, "scope": "中央" },
+  "shrinkage_k": 10,
+  "prior_place_rate": 0.3,
+  "tier_thresholds": { "high": 0.4, "low": 0.2 },
+  "jockeys": {
+    "example-jockey": {
+      "name": "騎手名",
+      "starts": 20,
+      "top3": 6,
+      "place_rate": 0.3,
+      "shrunk_rate": 0.3,
+      "tier": "mid"
+    }
+  },
+  "trainers": {
+    "example-trainer": {
+      "name": "調教師名",
+      "starts": 20,
+      "top3": 6,
+      "place_rate": 0.3,
+      "shrunk_rate": 0.3,
+      "tier": "mid"
+    }
+  }
+}
+```
 
 ## 同時実行数
 

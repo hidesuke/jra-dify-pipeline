@@ -4,7 +4,13 @@
  * Usage: node --experimental-strip-types scripts/test-access.mjs
  */
 
-import { authorizePredict } from "../src/access.ts";
+import worker from "../src/index.ts";
+import { MemorySeedKv } from "../src/seedStore.ts";
+import {
+  authorizePredict,
+  configuredStatsReadClientIds,
+  configuredStatsReadServiceTokens,
+} from "../src/access.ts";
 
 let failed = 0;
 function assert(cond, msg) {
@@ -309,6 +315,202 @@ try {
 
   {
     assert((await decide({})) === 401, "configured Access with no credentials is 401");
+  }
+
+  assert(configuredStatsReadServiceTokens({}).length === 0, "read-only service token list defaults to empty");
+  assert(
+    configuredStatsReadServiceTokens({ CF_ACCESS_STATS_READ_SERVICE_TOKENS: "   " }).length === 0,
+    "blank read-only service token list does not fall back to grok-bot-api"
+  );
+  assert(
+    configuredStatsReadClientIds({ CF_ACCESS_STATS_READ_CLIENT_IDS: " read-a.access , read-b.access " }).join(",") ===
+      "read-a.access,read-b.access",
+    "read-only client ids are trimmed"
+  );
+  assert(configuredStatsReadClientIds({}).length === 0, "read-only client id list defaults to empty");
+
+  const READ_NAME = "stats-reader";
+  const READ_CLIENT = "read-client.access";
+
+  function workerEnv(over = {}) {
+    return {
+      DIFY_API_KEY: "test-key",
+      DIFY_API_URL: "https://dify.example/v1/workflows/run",
+      CHECKSUM_SEED: new MemorySeedKv(),
+      ...accessEnv(over),
+    };
+  }
+
+  async function callWorker(path, env, init = {}, ctx = {}) {
+    const res = await worker.fetch(new Request(`https://jra-dify-pipeline.hdsk.workers.dev${path}`, init), env, ctx);
+    const text = await res.text();
+    let json = null;
+    if (text) {
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = null;
+      }
+    }
+    return { status: res.status, text, json, headers: res.headers };
+  }
+
+  function jwtHeaders(token, extra = {}) {
+    return { "Cf-Access-Jwt-Assertion": token, ...extra };
+  }
+
+  async function expectReadOnlyRejected(env, headers, label) {
+    for (const path of ["/kick", "/run", "/seed", "/verify", "/concurrency"]) {
+      const res = await callWorker(path, env, { headers });
+      assert(res.status === 401, `${label} ${path} is 401, got ${res.status}`);
+    }
+    const post = await callWorker("/stats/jockey-trainer", env, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert(post.status === 403, `${label} POST /stats/jockey-trainer is 403, got ${post.status} ${post.text}`);
+    const get = await callWorker("/stats/jockey-trainer", env, { headers });
+    assert(get.status === 404 && get.json?.error === "not_found", `${label} GET stats is allowed, got ${get.status} ${get.text}`);
+    const head = await callWorker("/stats/jockey-trainer", env, { method: "HEAD", headers });
+    assert(head.status === 404 && head.text === "", `${label} HEAD stats is allowed, got ${head.status}`);
+  }
+
+  {
+    const env = accessEnv({ CF_ACCESS_STATS_READ_SERVICE_TOKENS: READ_NAME });
+    const jwt = await signJwt(basePayload({ common_name: READ_NAME }));
+    assert(
+      (await decide({ "Cf-Access-Jwt-Assertion": jwt }, env)) === 401,
+      "read-only service token does not pass authorizePredict"
+    );
+  }
+
+  {
+    const env = accessEnv({ CF_ACCESS_STATS_READ_CLIENT_IDS: READ_CLIENT });
+    const jwt = await signJwt(basePayload({ common_name: READ_CLIENT }));
+    assert(
+      (await decide({ "Cf-Access-Jwt-Assertion": jwt }, env)) === 401,
+      "read-only client id does not pass authorizePredict"
+    );
+  }
+
+  {
+    const env = workerEnv({ CF_ACCESS_STATS_READ_SERVICE_TOKENS: READ_NAME });
+    const jwt = await signJwt(basePayload({ common_name: READ_NAME }));
+    await expectReadOnlyRejected(env, jwtHeaders(jwt), "read-only name");
+    const mixedCase = await signJwt(basePayload({ common_name: "Stats-Reader" }));
+    const cased = await callWorker("/stats/jockey-trainer", env, { headers: jwtHeaders(mixedCase) });
+    assert(cased.status === 404, `read-only service token name is case-insensitive, got ${cased.status}`);
+  }
+
+  {
+    const env = workerEnv({ CF_ACCESS_STATS_READ_CLIENT_IDS: READ_CLIENT });
+    const jwt = await signJwt(basePayload({ common_name: READ_CLIENT }));
+    await expectReadOnlyRejected(env, jwtHeaders(jwt), "read-only client id");
+    const wrongCase = await signJwt(basePayload({ common_name: "Read-Client.access" }));
+    const rejected = await callWorker("/stats/jockey-trainer", env, { headers: jwtHeaders(wrongCase) });
+    assert(rejected.status === 401, `read-only client id compare is case-sensitive, got ${rejected.status}`);
+  }
+
+  {
+    const env = workerEnv({ CF_ACCESS_STATS_READ_CLIENT_IDS: READ_CLIENT });
+    const jwt = await signJwt(basePayload({}));
+    const headers = jwtHeaders(jwt, { "CF-Access-Client-Id": READ_CLIENT });
+    const got = await callWorker("/stats/jockey-trainer", env, { headers });
+    assert(got.status === 404, `read-only client id header passes GET when common_name is absent, got ${got.status}`);
+    const post = await callWorker("/stats/jockey-trainer", env, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert(post.status === 403, `read-only client id header cannot POST, got ${post.status}`);
+    const named = await signJwt(basePayload({ common_name: "not-allowed" }));
+    const blocked = await callWorker("/stats/jockey-trainer", env, {
+      headers: jwtHeaders(named, { "CF-Access-Client-Id": READ_CLIENT }),
+    });
+    assert(blocked.status === 401, `unauthorized common_name is not rescued by a read-only client id header, got ${blocked.status}`);
+  }
+
+  {
+    const env = workerEnv({ CF_ACCESS_STATS_READ_CLIENT_IDS: READ_CLIENT });
+    const jwt = await signJwt(basePayload({ sub: READ_CLIENT }));
+    const got = await callWorker("/stats/jockey-trainer", env, { headers: jwtHeaders(jwt) });
+    assert(got.status === 404, `sub matching a read-only client id can GET, got ${got.status}`);
+    const kick = await callWorker("/kick", env, { headers: jwtHeaders(jwt) });
+    assert(kick.status === 401, `sub matching a read-only client id cannot open /kick, got ${kick.status}`);
+  }
+
+  {
+    const env = workerEnv({ CF_ACCESS_STATS_READ_SERVICE_TOKENS: READ_NAME });
+    const jwt = await signJwt(basePayload({ email: "other@example.com", common_name: READ_NAME }));
+    const got = await callWorker("/stats/jockey-trainer", env, { headers: jwtHeaders(jwt) });
+    assert(got.status === 401, `disallowed email is not accepted as a read-only service token, got ${got.status}`);
+  }
+
+  {
+    const env = workerEnv();
+    const jwt = await signJwt(basePayload({ common_name: READ_NAME }));
+    const got = await callWorker("/stats/jockey-trainer", env, { headers: jwtHeaders(jwt) });
+    assert(got.status === 401, `read-only name is ignored until the read-only list is set, got ${got.status}`);
+  }
+
+  {
+    const env = workerEnv({ CF_ACCESS_STATS_READ_SERVICE_TOKENS: READ_NAME });
+    const jwt = await signJwt(basePayload({ email: "owner@example.com" }));
+    const got = await callWorker("/stats/jockey-trainer", env, { headers: jwtHeaders(jwt) });
+    assert(got.status === 404, `allowed email can GET stats without being on the read-only list, got ${got.status}`);
+    const post = await callWorker("/stats/jockey-trainer", env, {
+      method: "POST",
+      headers: { ...jwtHeaders(jwt), "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert(post.status === 400, `allowed email can POST stats, got ${post.status} ${post.text}`);
+  }
+
+  {
+    const env = workerEnv({
+      CF_ACCESS_STATS_READ_SERVICE_TOKENS: READ_NAME,
+      PREDICT_SECRET: "local-dev-secret",
+    });
+    const jwt = await signJwt(basePayload({ common_name: READ_NAME }));
+    const post = await callWorker("/stats/jockey-trainer", env, {
+      method: "POST",
+      headers: {
+        ...jwtHeaders(jwt),
+        Authorization: "Bearer local-dev-secret",
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+    assert(post.status === 400, `bearer still posts when a read-only JWT is also present, got ${post.status} ${post.text}`);
+    const kick = await callWorker("/kick", env, { headers: jwtHeaders(await signJwt(basePayload({ common_name: "grok-bot-api" }))) });
+    assert(kick.status === 200, `full service token still opens /kick while a read-only list is set, got ${kick.status}`);
+    const fullPost = await callWorker("/stats/jockey-trainer", env, {
+      method: "POST",
+      headers: {
+        ...jwtHeaders(await signJwt(basePayload({ common_name: "grok-bot-api" }))),
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+    assert(fullPost.status === 400, `full service token can POST stats, got ${fullPost.status} ${fullPost.text}`);
+  }
+
+  {
+    const env = workerEnv({ CF_ACCESS_STATS_READ_SERVICE_TOKENS: READ_NAME });
+    const ctx = { access: { getIdentity: async () => ({ common_name: READ_NAME }) } };
+    const got = await callWorker("/stats/jockey-trainer", env, {}, ctx);
+    assert(got.status === 404, `runtime read-only identity can GET, got ${got.status} ${got.text}`);
+    const post = await callWorker(
+      "/stats/jockey-trainer",
+      env,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" },
+      ctx
+    );
+    assert(post.status === 403, `runtime read-only identity cannot POST, got ${post.status}`);
+    const run = await callWorker("/run", env, {}, ctx);
+    assert(run.status === 401, `runtime read-only identity cannot open /run, got ${run.status}`);
+    assert((await decide({}, env, ctx)) === 401, "runtime read-only identity does not pass authorizePredict");
   }
 } finally {
   globalThis.fetch = originalFetch;
