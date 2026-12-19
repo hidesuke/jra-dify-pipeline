@@ -1,15 +1,29 @@
 // 通知。
 //
 // レースの最終失敗と、一括投入の完了は Webhook（HTTP POST 1 回）。
+// 途中ノードの異常は dify_error。最終失敗の race_failed も残す。
+// 同じ試行で両方送るときは、dify_error を送り終えてから race_failed を送る。
 // NOTIFY_WEBHOOK_URL が未設定のとき、最終失敗だけ従来のメールに戻す。
+// dify_error のメールは無い。URL が無ければ送らない。
 // 一括完了のメールは元々無いので、URL が無ければ送らない。
 // 馬柱 URL の検証失敗は seed 補正用のメールのまま（Webhook には載せない）。
 //
 // シークレットは NOTIFY_WEBHOOK_URL と NOTIFY_WEBHOOK_KEY。
 // キーは値だけを入れ、ここで Authorization: Bearer を付ける。
 // ヘッダー名は平文の NOTIFY_WEBHOOK_KEY_HEADER（未設定なら Authorization）。
+// dify_error の量は平文の NOTIFY_DIFY_ERROR_MODE（all / final_only / off）。
 // 通知の失敗は投げない。ack や再試行回数は変えない。待ちは約 10 秒。
 
+import type { DifyNodeError } from "./dify.ts";
+import {
+  claimDailyBillingAlert,
+  classifyDifyErrorCategory,
+  isDifyErrorCategory,
+  type BillingKv,
+  type DifyAttemptDecision,
+  type DifyErrorCategory,
+  type DifyNotifyOutcome,
+} from "./difyError.ts";
 import type { RaceUrlCheck } from "./verifyRaceUrl";
 
 /** Workers の send_email バインディング（Email Service） */
@@ -37,6 +51,10 @@ export interface NotifyEnv {
   NOTIFY_WEBHOOK_KEY?: string;
   /** 平文のヘッダー名。未設定なら Authorization */
   NOTIFY_WEBHOOK_KEY_HEADER?: string;
+  /** 平文。all（既定）/ final_only / off。dify_error だけを絞る */
+  NOTIFY_DIFY_ERROR_MODE?: string;
+  /** 課金切れ通知を開催日で 1 件に抑える。既存の CHECKSUM_SEED */
+  CHECKSUM_SEED?: BillingKv;
 }
 
 /** 通知の POST を待つ上限。超えたら握って捨てる。 */
@@ -110,6 +128,19 @@ export function raceKeyOf(targetDate: string, venueCode: string, raceNo: number)
   return `${compact}-${venue}-${race}`;
 }
 
+/** race_key の日付を `YYYY-MM-DD` にする。読めなければ空。 */
+export function dateFromRaceKey(raceKey: string): string {
+  const match = /^(\d{4})(\d{2})(\d{2})/.exec(raceKey);
+  if (!match) return "";
+  return `${match[1]}-${match[2]}-${match[3]}`;
+}
+
+function jobsPathOf(targetDate: string, venueCode: string, raceNo: number): string {
+  const venue = venueCode.padStart(2, "0");
+  const params = `date=${encodeURIComponent(targetDate)}&venue=${encodeURIComponent(venue)}&race=${encodeURIComponent(String(raceNo))}`;
+  return `/run?${params}`;
+}
+
 export interface RaceFailedInput {
   targetDate: string;
   venueCode: string;
@@ -118,6 +149,8 @@ export interface RaceFailedInput {
   detail: string;
   workflowRunId?: string;
   occurredAt?: Date;
+  /** 省略時は detail だけから分ける。ノードがある試行は呼び出し側が渡す。 */
+  category?: DifyErrorCategory;
 }
 
 export interface RaceFailedPayload {
@@ -127,6 +160,7 @@ export interface RaceFailedPayload {
   run_id: string;
   phase_at_failure: "dify";
   error: string;
+  category: DifyErrorCategory;
   attempts: number;
   http_status?: number;
   inspect_path: string;
@@ -146,9 +180,12 @@ export function buildRaceFailedPayload(input: RaceFailedInput): RaceFailedPayloa
     run_id: input.workflowRunId?.trim() || "",
     phase_at_failure: "dify",
     error: shortError(input.detail),
+    category:
+      input.category ??
+      classifyDifyErrorCategory({ outcome: "failed", detail: input.detail, nodeErrors: [] }),
     attempts: input.attempts,
     inspect_path: `/verify?${params}`,
-    jobs_path: `/run?${params}`,
+    jobs_path: jobsPathOf(input.targetDate, input.venueCode, input.raceNo),
     occurred_at_jst: formatJstNow(input.occurredAt ?? new Date()),
   };
   const httpStatus = httpStatusOfDetail(input.detail);
@@ -188,8 +225,11 @@ export function buildBatchCompletedPayload(input: BatchCompletedInput): BatchCom
   };
 }
 
-/** 受け口が本番の失敗と区別できるテスト通知。レースは動かさない。 */
-export function buildNotifyTestPayload(occurredAt = new Date()): RaceFailedPayload {
+/** 受け口が本番の失敗と区別できるテスト通知。レースは動かさない。既定は race_failed。 */
+export function buildNotifyTestPayload(
+  occurredAt = new Date(),
+  category: DifyErrorCategory = "workflow_failed"
+): RaceFailedPayload {
   return {
     type: "race_failed",
     pipeline: PIPELINE,
@@ -198,6 +238,7 @@ export function buildNotifyTestPayload(occurredAt = new Date()): RaceFailedPaylo
     run_id: "test",
     phase_at_failure: "dify",
     error: "notify test",
+    category,
     attempts: 0,
     inspect_path: "/notify/test",
     jobs_path: "/notify/test",
@@ -205,7 +246,216 @@ export function buildNotifyTestPayload(occurredAt = new Date()): RaceFailedPaylo
   };
 }
 
-export type NotifyPayload = RaceFailedPayload | BatchCompletedPayload;
+export interface DifyErrorNodePayload {
+  node_id: string;
+  title: string;
+  node_type: string;
+  status: string;
+  error: string;
+  retry_index?: number;
+}
+
+export interface DifyErrorPayload {
+  type: "dify_error";
+  pipeline: typeof PIPELINE;
+  race_key: string;
+  /** race_key の日付。YYYY-MM-DD */
+  date: string;
+  run_id: string;
+  workflow_run_id: string;
+  attempt: number;
+  /** この試行でリトライが終わるか */
+  final: boolean;
+  outcome: DifyNotifyOutcome;
+  workflow_status?: string;
+  exceptions_count?: number;
+  node_errors: DifyErrorNodePayload[];
+  category: DifyErrorCategory;
+  occurred_at_jst: string;
+  jobs_path: string;
+  /** この開催日の課金切れ通知は、この 1 件のあとを省く */
+  suppress_following?: true;
+  test?: true;
+}
+
+export interface DifyErrorInput {
+  targetDate: string;
+  venueCode: string;
+  raceNo: number;
+  attempts: number;
+  workflowRunId?: string;
+  workflowStatus?: string;
+  exceptionsCount?: number;
+  nodeErrors: DifyNodeError[];
+  category: DifyErrorCategory;
+  outcome: DifyNotifyOutcome;
+  final: boolean;
+  occurredAt?: Date;
+  suppressFollowing?: boolean;
+  jobsPath?: string;
+}
+
+export function buildDifyErrorPayload(input: DifyErrorInput): DifyErrorPayload {
+  const raceKey = raceKeyOf(input.targetDate, input.venueCode, input.raceNo);
+  const runId = input.workflowRunId?.trim() || "";
+  const payload: DifyErrorPayload = {
+    type: "dify_error",
+    pipeline: PIPELINE,
+    race_key: raceKey,
+    date: dateFromRaceKey(raceKey),
+    run_id: runId,
+    workflow_run_id: runId,
+    attempt: input.attempts,
+    final: input.final,
+    outcome: input.outcome,
+    node_errors: input.nodeErrors.map(nodeErrorPayload),
+    category: input.category,
+    occurred_at_jst: formatJstNow(input.occurredAt ?? new Date()),
+    jobs_path: input.jobsPath ?? jobsPathOf(input.targetDate, input.venueCode, input.raceNo),
+  };
+  if (input.workflowStatus) payload.workflow_status = input.workflowStatus;
+  if (input.exceptionsCount != null) payload.exceptions_count = input.exceptionsCount;
+  if (input.suppressFollowing) payload.suppress_following = true;
+  return payload;
+}
+
+function nodeErrorPayload(node: DifyNodeError): DifyErrorNodePayload {
+  const payload: DifyErrorNodePayload = {
+    node_id: node.node_id,
+    title: node.title,
+    node_type: node.node_type,
+    status: node.status,
+    error: shortError(node.error),
+  };
+  if (node.retry_index != null) payload.retry_index = node.retry_index;
+  return payload;
+}
+
+/** `/notify/test?type=dify_error` のダミー。予想は動かさない。 */
+export function buildDifyErrorTestPayload(options?: {
+  occurredAt?: Date;
+  category?: DifyErrorCategory;
+}): DifyErrorPayload {
+  const category = options?.category ?? "llm_billing_or_quota";
+  const outcome: DifyNotifyOutcome =
+    category === "timeout" ? "timeout" : category === "disconnect" ? "disconnect" : "failed";
+  const payload: DifyErrorPayload = {
+    type: "dify_error",
+    pipeline: PIPELINE,
+    test: true,
+    race_key: "20990101-01-01",
+    date: "2099-01-01",
+    run_id: "test",
+    workflow_run_id: "test",
+    attempt: 0,
+    final: true,
+    outcome,
+    workflow_status: "failed",
+    exceptions_count: 1,
+    node_errors: [
+      {
+        node_id: "node-test",
+        title: "LLM",
+        node_type: "llm",
+        status: "failed",
+        error: "[gemini] You exceeded your current quota",
+        retry_index: 0,
+      },
+    ],
+    category,
+    occurred_at_jst: formatJstNow(options?.occurredAt ?? new Date()),
+    jobs_path: "/notify/test",
+  };
+  if (category === "llm_billing_or_quota") payload.suppress_following = true;
+  return payload;
+}
+
+export interface DifyAttemptReport {
+  targetDate: string;
+  venueCode: string;
+  raceNo: number;
+  raceUrl: string;
+  attempts: number;
+  detail: string;
+  workflowRunId?: string;
+  workflowStatus?: string;
+  exceptionsCount?: number;
+  nodeErrors: DifyNodeError[];
+  occurredAt?: Date;
+}
+
+/**
+ * 1 試行の通知。dify_error を送り終えてから race_failed を送る。
+ * 課金切れは開催日の最初の 1 件だけ。あとはログのみ。
+ * 失敗しても投げない。
+ */
+export async function notifyDifyAttempt(
+  env: NotifyEnv,
+  report: DifyAttemptReport,
+  decision: DifyAttemptDecision,
+  options?: { fetch?: typeof fetch }
+): Promise<void> {
+  let deliver = true;
+  let suppressFollowing = false;
+  if (decision.category === "llm_billing_or_quota") {
+    const claim = await claimDailyBillingAlert(env.CHECKSUM_SEED, report.targetDate, report.occurredAt?.getTime());
+    deliver = claim.deliver;
+    suppressFollowing = claim.deliver;
+    if (!deliver) {
+      console.warn(
+        JSON.stringify({
+          event: "dify_billing_suppressed",
+          date: report.targetDate,
+          race_key: raceKeyOf(report.targetDate, report.venueCode, report.raceNo),
+          category: decision.category,
+        })
+      );
+      return;
+    }
+  }
+
+  if (decision.sendDifyError && webhookConfigured(env)) {
+    await postNotifyWebhook(
+      env,
+      buildDifyErrorPayload({
+        targetDate: report.targetDate,
+        venueCode: report.venueCode,
+        raceNo: report.raceNo,
+        attempts: report.attempts,
+        workflowRunId: report.workflowRunId,
+        workflowStatus: report.workflowStatus,
+        exceptionsCount: report.exceptionsCount,
+        nodeErrors: report.nodeErrors,
+        category: decision.category,
+        outcome: decision.outcome,
+        final: decision.final,
+        occurredAt: report.occurredAt,
+        suppressFollowing,
+      }),
+      options
+    );
+  }
+
+  if (decision.sendRaceFailed) {
+    await notifyDifyFailure(
+      env,
+      {
+        targetDate: report.targetDate,
+        venueCode: report.venueCode,
+        raceNo: report.raceNo,
+        raceUrl: report.raceUrl,
+        attempts: report.attempts,
+        detail: decision.raceFailedDetail,
+        workflowRunId: report.workflowRunId,
+        occurredAt: report.occurredAt,
+        category: decision.category,
+      },
+      options
+    );
+  }
+}
+
+export type NotifyPayload = RaceFailedPayload | BatchCompletedPayload | DifyErrorPayload;
 
 /** キーが無ければ認証ヘッダーは付けない。content-type は常に JSON。 */
 export function webhookHeaders(env: NotifyEnv): Headers {
@@ -355,10 +605,11 @@ export function formatDifyFailureEmail(params: {
   raceUrl: string;
   attempts: number;
   detail: string;
+  category?: DifyErrorCategory;
 }): { subject: string; text: string } {
-  const { targetDate, venueCode, raceNo, raceUrl, attempts, detail } = params;
+  const { targetDate, venueCode, raceNo, raceUrl, attempts, detail, category } = params;
   const subject = `[jra-dify-pipeline] Dify失敗 ${targetDate} 場:${venueCode} ${raceNo}R`;
-  const text = [
+  const lines = [
     `Dify ワークフローがリトライ上限後も失敗しました。`,
     ``,
     `対象日: ${targetDate}`,
@@ -367,10 +618,15 @@ export function formatDifyFailureEmail(params: {
     `試行回数: ${attempts}`,
     `URL: ${raceUrl}`,
     `詳細: ${detail}`,
-    ``,
-    `タイムアウト／切断は成功扱いでリトライしていません。この通知はそれ以外のエラーが解消しなかった場合のみ送られます。`,
-  ].join("\n");
-  return { subject, text };
+  ];
+  if (category) lines.push(`分類: ${category}`);
+  lines.push(``);
+  if (category === "llm_billing_or_quota") {
+    lines.push(`課金切れまたはクォータ超過の可能性が高いです。同じ日の他のレースも同じ理由で失敗する可能性が高いです。この通知のあとは、同じ日の同種の通知を省きます。`);
+  } else {
+    lines.push(`タイムアウト／切断は成功扱いでリトライしていません。この通知はそれ以外のエラーが解消しなかった場合のみ送られます。`);
+  }
+  return { subject, text: lines.join("\n") };
 }
 
 /**
@@ -389,14 +645,19 @@ export async function notifyDifyFailure(
     detail: string;
     workflowRunId?: string;
     occurredAt?: Date;
+    category?: DifyErrorCategory;
   },
   options?: { fetch?: typeof fetch }
 ): Promise<boolean> {
+  const category =
+    params.category ??
+    classifyDifyErrorCategory({ outcome: "failed", detail: params.detail, nodeErrors: [] });
+  const withCategory = { ...params, category };
   if (webhookConfigured(env)) {
-    const result = await postNotifyWebhook(env, buildRaceFailedPayload(params), options);
+    const result = await postNotifyWebhook(env, buildRaceFailedPayload(withCategory), options);
     return result.sent;
   }
-  const mail = formatDifyFailureEmail(params);
+  const mail = formatDifyFailureEmail(withCategory);
   console.log(
     `Notifying Dify failure for ${params.targetDate} 場:${params.venueCode} ${params.raceNo}R after ${params.attempts} attempt(s)`
   );
@@ -421,7 +682,8 @@ const NO_STORE = { "cache-control": "no-store" };
 
 /**
  * POST /notify/test。認証は呼び出し側。
- * 受け口へ race_failed のテストを 1 件送る。レースもメールも動かさない。
+ * 既定は race_failed のテスト。`?type=dify_error` で途中エラーのテスト。
+ * `category` に分類名を付けるとその値を使う。レースもメールも動かさない。
  */
 export async function handleNotifyTest(
   req: Request,
@@ -440,10 +702,17 @@ export async function handleNotifyTest(
       { status: 503, headers: NO_STORE }
     );
   }
-  const payload = buildNotifyTestPayload(options?.now ?? new Date());
+  const url = new URL(req.url);
+  const requested = url.searchParams.get("category")?.trim();
+  const category = isDifyErrorCategory(requested) ? requested : undefined;
+  const now = options?.now ?? new Date();
+  const payload =
+    url.searchParams.get("type")?.trim() === "dify_error"
+      ? buildDifyErrorTestPayload({ occurredAt: now, category })
+      : buildNotifyTestPayload(now, category);
   const result = await postNotifyWebhook(env, payload, options);
   return Response.json(
-    { ok: result.sent, type: payload.type, test: true, status: result.status },
+    { ok: result.sent, type: payload.type, test: true, status: result.status, category: payload.category },
     { status: result.sent ? 200 : 502, headers: NO_STORE }
   );
 }
