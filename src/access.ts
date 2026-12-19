@@ -237,7 +237,7 @@ export function predictAuthConfigured(env: PredictAuthEnv): boolean {
 }
 
 /**
- * `/run`・`/kick`・`/verify`・`/seed`・`/concurrency` と `POST /stats/jockey-trainer` を通してよければ null。拒否なら Response。
+ * `/run`・`/kick`・`/verify`・`/seed`・`/concurrency`・`/notify/test` と `POST /stats/jockey-trainer` を通してよければ null。拒否なら Response。
  * Access 未設定のまま公開しない。
  * email が許可されていれば従来どおり通す。email が無い Service Token は、
  * 署名・AUD・有効期限・issuer を検証した JWT の common_name（トークン名または Client ID）が
