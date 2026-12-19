@@ -8,7 +8,12 @@ import {
   buildLatestBaba,
   resolveVenueKey,
 } from "./baba.ts";
-import { notifyDifyFailure, notifyRaceUrlFailures } from "./notify.ts";
+import {
+  handleNotifyTest,
+  notifyBatchCompleted,
+  notifyDifyFailure,
+  notifyRaceUrlFailures,
+} from "./notify.ts";
 import { verifyVenue1RUrls, type RaceUrlCheck } from "./verifyRaceUrl.ts";
 import { DEFAULT_PREFIX } from "./checksum.ts";
 import {
@@ -73,6 +78,12 @@ export interface Env {
   NOTIFY_EMAIL?: string;
   /** From（koumeinowana.info 上のアドレス） */
   NOTIFY_FROM?: string;
+  /** 最終失敗と一括完了の Webhook。未設定なら最終失敗はメール、一括完了は送らない */
+  NOTIFY_WEBHOOK_URL?: string;
+  /** Webhook のキー本体。Bearer は Worker が付ける */
+  NOTIFY_WEBHOOK_KEY?: string;
+  /** キーを載せるヘッダー名。未設定なら Authorization */
+  NOTIFY_WEBHOOK_KEY_HEADER?: string;
 }
 
 /** RaceMessage に載せる馬場サマリ（remarks へ差し込む） */
@@ -149,11 +160,11 @@ function raceLabel(body: RaceMessage): string {
   return `${body.targetDate} 場:${body.venueCode} ${body.raceNo}R`;
 }
 
-/** リトライ対象の失敗。最終回はメールして ack。それ以外は retry()（attempts が増える）。 */
+/** リトライ対象の失敗。最終回だけ通知して ack。途中は retry()（attempts が増える）。通知失敗でも ack は変えない。 */
 async function finishRetryable(
   msg: Message<RaceMessage>,
   env: Env,
-  outcome: { attempts: number; detail: string },
+  outcome: { attempts: number; detail: string; workflowRunId?: string },
   settle: { ack: () => void; retry: () => void }
 ): Promise<void> {
   const { targetDate, venueCode, raceNo, raceUrl } = msg.body;
@@ -165,6 +176,7 @@ async function finishRetryable(
       raceUrl,
       attempts: outcome.attempts,
       detail: outcome.detail,
+      workflowRunId: outcome.workflowRunId,
     });
     settle.ack();
     return;
@@ -221,7 +233,12 @@ async function processRaceMessage(msg: Message<RaceMessage>, env: Env): Promise<
     }
 
     console.error(`Dify retryable failure: ${remarks} ${outcome.detail}`);
-    await finishRetryable(msg, env, { attempts, detail: outcome.detail }, { ack, retry });
+    await finishRetryable(
+      msg,
+      env,
+      { attempts, detail: outcome.detail, workflowRunId: outcome.workflowRunId },
+      { ack, retry }
+    );
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     console.error(`Dify consumer threw: ${remarks} ${detail}`);
@@ -301,6 +318,12 @@ export default {
 
     if (rows.length === 0) {
       console.log(`No races enqueued for ${targetDateKey} after 1R URL verification`);
+      await notifyBatchCompleted(env, {
+        date: targetDateKey,
+        source: "cron",
+        enqueued: 0,
+        skippedVenues: errorPageVenues(checks),
+      });
       return;
     }
 
@@ -319,11 +342,17 @@ export default {
     console.log(
       `Successfully enqueued ${messages.length} races for ${targetDateKey} (seeds=${formatResolvedSeeds(seeds)})`
     );
+    await notifyBatchCompleted(env, {
+      date: targetDateKey,
+      source: "cron",
+      enqueued: messages.length,
+      skippedVenues: errorPageVenues(checks),
+    });
   },
 
   // 2. Queue Consumer: Dify API を streaming でキック。
   //    同時に投げるのは N 件（KV、未設定なら 3）。バッチは max_concurrency=1 で 1 本だけ。
-  //    成功 = workflow_finished(succeeded)。タイムアウト／切断は ack。他エラーは最大 3 回リトライ後にメール。
+  //    成功 = workflow_finished(succeeded)。タイムアウト／切断は ack。他エラーは最大 3 回リトライ後に通知。
   async queue(batch: MessageBatch<RaceMessage>, env: Env): Promise<void> {
     const setting = await readConcurrency(env.CHECKSUM_SEED);
     const { active, deferred } = splitForConcurrency(batch.messages, setting.concurrency);
@@ -405,6 +434,12 @@ async function handleFetch(req: Request, env: Env, ctx: ExecutionContext): Promi
     return handleConcurrencyRequest(req, env.CHECKSUM_SEED);
   }
 
+  if (path === "/notify/test") {
+    const denied = await authorizePredict(req, env, ctx);
+    if (denied) return denied;
+    return handleNotifyTest(req, env);
+  }
+
   if (path === "/stats/jockey-trainer") {
     return handleJockeyTrainerStats(req, env, ctx);
   }
@@ -476,6 +511,10 @@ async function recordFailuresAndNotify(
   });
 }
 
+function errorPageVenues(checks: RaceUrlCheck[]): string[] {
+  return checks.filter((c) => c.kind === "error_page").map((c) => c.venueCode);
+}
+
 function logVerification(date: string, checks: RaceUrlCheck[]): void {
   if (checks.length === 0) {
     console.log(`1R URL verification skipped for ${date} (no 1R in selection)`);
@@ -526,6 +565,12 @@ async function enqueueAfterSeedUpdate(
       },
     }));
     if (messages.length > 0) await sendRaceBatch(env, messages);
+    await notifyBatchCompleted(env, {
+      date: item.date,
+      source: "seed",
+      enqueued: messages.length,
+      skippedVenues: [...stillBad],
+    });
     const preview = okRows
       .map((r) => {
         const baba = babaByVenue.get(r.venueCode);
@@ -759,6 +804,12 @@ async function enqueueRaces(req: Request, env: Env): Promise<Response> {
   logVerification(resolved.date, checks);
 
   if (rows.length === 0) {
+    await notifyBatchCompleted(env, {
+      date: resolved.date,
+      source: "run",
+      enqueued: 0,
+      skippedVenues: errorPageVenues(checks),
+    });
     const detail = formatVerifyLines(checks);
     const text = `No races enqueued for ${resolved.date} (1R URL verification failed)\n${detail}\n`;
     return plainOrKickResult(req, false, text, 422, "1R URL の検証に失敗したため投入しませんでした。");
@@ -777,6 +828,12 @@ async function enqueueRaces(req: Request, env: Env): Promise<Response> {
   }));
 
   await sendRaceBatch(env, messages);
+  await notifyBatchCompleted(env, {
+    date: resolved.date,
+    source: "run",
+    enqueued: messages.length,
+    skippedVenues: errorPageVenues(checks),
+  });
   const skipped = checks.filter((c) => c.kind === "error_page");
   const verifyBlock = checks.length
     ? `\n1R verification:\n${formatVerifyLines(checks)}\n`

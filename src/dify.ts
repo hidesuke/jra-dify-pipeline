@@ -10,9 +10,9 @@ export const DIFY_QUEUE_MAX_RETRIES = 3; // wrangler.jsonc の max_retries と�
 
 export type DifyRunOutcome =
   | { kind: "success"; workflowRunId?: string; detail: string }
-  | { kind: "timeout"; detail: string }
-  | { kind: "disconnect"; detail: string }
-  | { kind: "retryable"; detail: string };
+  | { kind: "timeout"; workflowRunId?: string; detail: string }
+  | { kind: "disconnect"; workflowRunId?: string; detail: string }
+  | { kind: "retryable"; workflowRunId?: string; detail: string };
 
 export interface DifyRunInput {
   apiUrl: string;
@@ -119,10 +119,8 @@ export async function consumeDifySseStream(
       if (id) workflowRunId = id;
       const outcome = classifySseEvent(ev.eventType, ev.data);
       if (outcome.kind === "ignore") continue;
-      if (outcome.kind === "success") {
-        return { ...outcome, workflowRunId: workflowRunId ?? outcome.workflowRunId };
-      }
-      return outcome;
+      const runId = workflowRunId ?? outcome.workflowRunId;
+      return runId ? { ...outcome, workflowRunId: runId } : outcome;
     }
     return null;
   };
@@ -149,6 +147,7 @@ export async function consumeDifySseStream(
   } catch (error) {
     return {
       kind: "disconnect",
+      workflowRunId,
       detail: error instanceof Error ? error.message : String(error),
     };
   } finally {
@@ -161,6 +160,7 @@ export async function consumeDifySseStream(
 
   return {
     kind: "disconnect",
+    workflowRunId,
     detail: workflowRunId
       ? `stream ended without workflow_finished (workflow_run_id=${workflowRunId})`
       : "stream ended without workflow_finished",

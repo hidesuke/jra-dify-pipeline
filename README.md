@@ -15,6 +15,7 @@ Cron（金・土 16:45 JST） ─┐
 GET|POST /run（認証必須） ─┴─→ KV の seed で URL 生成 → 各場1R検証 → jra-race-queue → Dify（同時 N 件、既定 3）
 GET|POST /kick（フォーム）─┘                         └─ エラーページならメール（/seed リンク）＋その場をスキップ
 GET|POST|PUT /concurrency（認証必須） → KV の N を読む／書く（次のバッチから。デプロイ不要）
+POST /notify/test（認証必須） → 受け口へテスト通知を 1 件送る（レースは動かさない）
 GET|HEAD /stats/jockey-trainer（認証必須。読み取り専用トークン可） → KV の騎手・調教師成績 JSON
 POST /stats/jockey-trainer（フル権限のみ） → 同じキーへ保存
 
@@ -37,9 +38,10 @@ GET /seed        → 失敗した場の正しい 1R URL を入れて、その場
 | `GET /baba` | 馬場データの確認用ダンプ（全計測）。認証なし。キュー投入なし |
 | `GET /robots.txt` | クローラ向けに `Disallow: /`（主要 AI ボット UA も明示）。索引・学習クローラ向けの最低限対策 |
 | `GET /concurrency` または `POST /concurrency`・`PUT /concurrency` | Dify へ同時に投げるレース数 N を読む／書く。認証は `/run` と同じ。未設定なら 3。1〜10 の整数。保存先は KV。次の Queue バッチから反映され、デプロイは不要 |
+| `POST /notify/test` | 受け口へ `race_failed` のテストを 1 件送る。認証は `/run` と同じ。`test: true` が付く。レースもメールも動かさない |
 | `GET /stats/jockey-trainer` または `HEAD` | 騎手・調教師の直近成績 JSON。認証必須。フル権限に加え、読み取り専用 Service Token も通す。未登録は `404` |
 | `POST /stats/jockey-trainer` | 成績 JSON を KV に保存する。フル権限のみ。読み取り専用トークンは `403` |
-| `queue` | Queue consumer。バッチの先頭 N 件だけ Dify へ並列に streaming POST する。余りは試行回数を増やさずにキューへ戻す。`workflow_finished`(succeeded) で成功。タイムアウト／切断は ack（リトライなし）。他エラーは最大 3 回リトライし、尽きるとメール通知 |
+| `queue` | Queue consumer。バッチの先頭 N 件だけ Dify へ並列に streaming POST する。余りは試行回数を増やさずにキューへ戻す。`workflow_finished`(succeeded) で成功。タイムアウト／切断は ack（リトライなし）。他エラーは最大 3 回リトライし、尽きると Webhook（未設定ならメール） |
 
 公開応答には `X-Robots-Tag: noindex, nofollow, noarchive` を付けます。HTML には同内容の `<meta name="robots">` もあります。`/baba/latest` など **意図した API 呼び出しは塞ぎません**（robots を無視しない正規クローラ向け）。
 
@@ -88,7 +90,7 @@ npm install
 | `npm run dev` | ローカル開発（`wrangler dev`） |
 | `npm run deploy` | 手元から Cloudflare へデプロイ（普段は `main` へのマージで自動） |
 | `npm run tail` | 本番ログを購読 |
-| `npm test` | 1R 検証、シード逆算、scheduled の翌日投入、Dify 同時実行数、Access 認証、騎手・調教師成績などのローカルテスト |
+| `npm test` | 1R 検証、シード逆算、scheduled の翌日投入、Dify 同時実行数、Access 認証、騎手・調教師成績、Webhook 通知などのローカルテスト |
 | `npm run cf-typegen` | Worker の型定義を生成 |
 
 その他の Wrangler サブコマンド（login / queues / secret など）は `npx wrangler` で実行します。
@@ -109,16 +111,19 @@ npm install
 | `CF_ACCESS_STATS_READ_SERVICE_TOKENS` | いいえ | `GET`/`HEAD /stats/jockey-trainer` だけの読み取り専用 Service Token 名。カンマ区切り。未設定または空なら誰も読み取り専用では通さない（`grok-bot-api` にはフォールバックしない）。ここに書いた名前をフル権限のリストにも入れると、そのトークンはフル権限になる |
 | `CF_ACCESS_STATS_READ_CLIENT_IDS` | いいえ | 読み取り専用 Service Token の Client ID。カンマ区切り。未設定または空なら Client ID では通さない。**Client Secret は入れない** |
 | `PREDICT_SECRET` | `/run`・`/kick`・`/seed`・`/concurrency`・`POST /stats/jockey-trainer` 用（代替） | 自分で決めた共有秘密。Cloudflare からは発行されない。CLI では `Authorization: Bearer` に付ける |
-| `NOTIFY_EMAIL` | 通知用 | 馬柱 URL エラーの通知先。**Email Routing で Verify 済みの Destination address**。`wrangler.jsonc` の `vars` に定義（ダッシュボードと同期） |
+| `NOTIFY_EMAIL` | 通知用 | 馬柱 URL エラーと、Webhook 未設定時のレース最終失敗の宛先。**Email Routing で Verify 済みの Destination address**。`wrangler.jsonc` の `vars` に定義（ダッシュボードと同期） |
 | `NOTIFY_FROM` | いいえ | 送信元。`koumeinowana.info` 上のアドレス。`wrangler.jsonc` の vars 既定は `noreply@koumeinowana.info` |
+| `NOTIFY_WEBHOOK_URL` | 任意の Secret | レース最終失敗と一括投入完了の POST 先。未設定または空白なら Webhook は送らない。`wrangler.jsonc` には書かない |
+| `NOTIFY_WEBHOOK_KEY` | 任意の Secret | 上の URL へ付けるキーの**値だけ**。Worker が `Authorization: Bearer` を付ける。空なら認証ヘッダーは付けない |
+| `NOTIFY_WEBHOOK_KEY_HEADER` | いいえ（平文） | キーを載せるヘッダー名。未設定または空白なら `Authorization`。`Authorization` 以外の名前のときは `Bearer` を付けず値をそのまま入れる。`Content-Type` と `Content-Length` は使わない |
 
-`/run`・`/kick`・`/verify`・`/seed`・`/concurrency`・`/stats/jockey-trainer` は `CF_ACCESS_TEAM_DOMAIN` と `CF_ACCESS_AUD`、または `PREDICT_SECRET` の少なくとも一方が無いと `503` です。インデックス `/` と `/baba`・`/baba/latest` は認証しません。読み取り専用トークン（`CF_ACCESS_STATS_READ_*`）が通るのは `GET`/`HEAD /stats/jockey-trainer` だけです。
+`/run`・`/kick`・`/verify`・`/seed`・`/concurrency`・`/notify/test`・`/stats/jockey-trainer` は `CF_ACCESS_TEAM_DOMAIN` と `CF_ACCESS_AUD`、または `PREDICT_SECRET` の少なくとも一方が無いと `503` です。インデックス `/` と `/baba`・`/baba/latest` は認証しません。読み取り専用トークン（`CF_ACCESS_STATS_READ_*`）が通るのは `GET`/`HEAD /stats/jockey-trainer` だけです。
 
 Service Token（トークン名の既定は `grok-bot-api`）の JWT には email がありません。Worker は署名・AUD・有効期限・issuer を検証したあと、`common_name`（トークン名、または Client ID）か `sub` が許可リストと一致するときだけ通します。未許可の `common_name` は `401` です。呼び出し側が Access に出すのは `CF-Access-Client-Id` と `CF-Access-Client-Secret` で、Worker が見る JWT は Access が付ける `Cf-Access-Jwt-Assertion` です。Client Secret はこのリポジトリにも Worker の変数にも書きません。
 
 チェックサムの加算定数（seed）は Workers KV（バインディング `CHECKSUM_SEED`）に保持します。同じ名前空間のキー `dify_concurrency` に、Dify へ同時投入するレース数 N も置きます（未設定なら 3。変更は `/concurrency`）。騎手・調教師の成績は同じ名前空間の `stats:jockey_trainer:v1` です（`checksum_seed:` では始まらないので、場ごとの seed 一覧には出ません）。チェックサム seed の未設定時の初期値は `0x4B`（2026 年の定数）です。`formulaVersion` が 2 でない古いレコードは、共通キーでも場ごとのキーでも無視します。場・年・回次の上書き `checksum_seed:{場コード}:{年}:{回次}`（例: `checksum_seed:04:2026:04`）がある開催だけ、共通キーの代わりにその値を使います。上書きが無い間の URL は、共通キーだけのときと同じです。`/seed` は共通キーを上書きしません。名前空間の表示名が違っていても、`wrangler.jsonc` の `binding` が `CHECKSUM_SEED` なら Worker から使えます。
 
-メール送信は Cloudflare Email Service の `send_email` バインディング（`EMAIL`）を使います。Resend 等の外部 API キーは不要です。検証済み Destination 宛てのみ（自分宛通知）なので Workers Free でも利用できます。
+メール送信は Cloudflare Email Service の `send_email` バインディング（`EMAIL`）を使います。Resend 等の外部 API キーは不要です。検証済み Destination 宛てのみ（自分宛通知）なので Workers Free でも利用できます。レースの最終失敗は、`NOTIFY_WEBHOOK_URL` があるときはメールを出さず Webhook だけです。馬柱 URL の検証失敗は、seed 補正のリンクを載せるため、これまでどおりメールです。
 
 ## Dify に渡すパラメータ
 
@@ -160,9 +165,91 @@ Queue consumer が `DIFY_API_URL` へ `POST` する JSON:
 | `workflow_finished` かつ `status=succeeded` | ack（成功） |
 | SSE `error` で message に timeout / timed out | ack（再実行しない。Dify 側では完了していることが多い） |
 | HTTP 408 / 504 / 524、またはストリーム切断 | ack（再実行しない） |
-| 上記以外のエラー（LLM／実行失敗、429 など） | 最大 3 回リトライ。尽きるとメール通知して ack |
+| 上記以外のエラー（LLM／実行失敗、429 など） | 最大 3 回リトライ。尽きると Webhook（未設定ならメール）して ack。通知が失敗しても ack と試行回数は変えない |
 
 チェックサムは場・回次・日次・月・日を、それぞれ十の位と一の位に分けて足します。2026-06 から 2026-10 の実 URL（小倉の場コード 10、函館の日次 10〜12、2026-10-18 の新潟・東京・京都を含む）で、同じ seed が場をまたいで一致することを確認しています。ある場だけ合わせたいときは `/seed` でその場の 1R URL を入れ、その場・年・回だけ別の seed を保存します。共通 seed は変わりません。
+
+## Webhook 通知
+
+レースが再試行を終えて最終的に失敗したときと、一括投入（Cron、`/run`、`/seed` の再投入）が終わったときに、運用 Bot の受け口へ JSON を 1 回 POST します。再試行の途中では送りません。タイムアウト／切断は成功扱いなので送りません。通知の失敗でジョブを失敗させたり、Queue の再試行を足したりはしません。待ちは約 10 秒で、本文は読みません。ログに出すのは `type` と HTTP ステータスだけで、URL とキーは出しません。
+
+bashira 版（`jra-bashira-pipeline` 0.4.0 以降）と同じく、次の Secret を使います。値はこのリポジトリに置きません。`npx wrangler secret put` か、ダッシュボードの Settings → Variables and Secrets で入れます。`secret put` はそれ自体がデプロイです。通知が要らないときは置かないでください。
+
+- `NOTIFY_WEBHOOK_URL`
+- `NOTIFY_WEBHOOK_KEY`
+
+`NOTIFY_WEBHOOK_KEY_HEADER` は Secret ではなく平文の変数です。`wrangler.jsonc` には入れていません。未設定または空白ならヘッダー名は `Authorization` で、値は `Bearer` のあとにキーを付けたものです。`Authorization` という名前は大文字小文字を問いません。それ以外のヘッダー名のときは、`Bearer` を付けず、キーをそのままそのヘッダーに入れます。キーが空なら認証ヘッダーは付けません。`Content-Type` と `Content-Length` はキーのヘッダーには使わず、本文は JSON のまま送ります。
+
+別のヘッダー名をデプロイのあとも残すときは、`vars` に `NOTIFY_WEBHOOK_KEY_HEADER` を足してください。ダッシュボードだけに置いた平文変数は、次の `wrangler deploy` で消えることがあります。
+
+未設定時の動作:
+
+| 出来事 | `NOTIFY_WEBHOOK_URL` がある | 無い、または空白 |
+| --- | --- | --- |
+| レースの最終失敗 | Webhook のみ。届かなくてもメールには戻さない | 従来のメール（`EMAIL` と宛先があるとき） |
+| 一括投入の完了 | Webhook のみ | 送らない（完了のメールは元々無い） |
+| 馬柱 URL の検証失敗 | 従来のメール | 従来のメール |
+
+一括完了は、その日のレースを Queue に入れ終えた時点です。Queue の各レースが Dify を終えるまで待ちません。件数を数える KV も足していません（Free プラン向けに、通知は fetch 1 回だけです）。bashira 版に `batch_completed` は無く、開催日バッチが上限で失敗したときの `batch_failed` があります。こちらは成功側の完了なので `batch_completed` にしています。
+
+最終失敗の例（値はダミー）:
+
+```json
+{
+  "type": "race_failed",
+  "pipeline": "jra-dify-pipeline",
+  "race_key": "20260912-06-01",
+  "run_id": "dummy-run",
+  "phase_at_failure": "dify",
+  "error": "HTTP 500: dummy",
+  "attempts": 4,
+  "http_status": 500,
+  "inspect_path": "/verify?date=2026-09-12&venue=06&race=1",
+  "jobs_path": "/run?date=2026-09-12&venue=06&race=1",
+  "occurred_at_jst": "2026-09-11T16:45:01+09:00"
+}
+```
+
+`race_key` は bashira と同じ `YYYYMMDD-場コード2桁-レース番号2桁` です。`run_id` は Dify の workflow run id で、ストリームに無ければ空文字です。`phase_at_failure` は常に `dify` です。`http_status` は本文から読めたときだけ入ります。`inspect_path` と `jobs_path` は、この Worker の `/verify` と `/run` です（bashira の `/admin/inspect` と `/admin/jobs` ではありません）。`pipeline` はこの Worker であることを受け口が区別するためのフィールドです。
+
+一括完了の例（値はダミー）:
+
+```json
+{
+  "type": "batch_completed",
+  "pipeline": "jra-dify-pipeline",
+  "date": "2026-09-12",
+  "source": "cron",
+  "enqueued": 24,
+  "skipped_venues": ["06"],
+  "occurred_at_jst": "2026-09-11T16:45:01+09:00"
+}
+```
+
+`source` は `cron`、`run`、`seed` のいずれかです。`skipped_venues` は、Cron と `/run` ではパラメータエラーで入れなかった場、`seed` では再検証に通らなかった場です。
+
+### テスト送信 `POST /notify/test`
+
+認証は `/run` や `/concurrency` と同じです。Cloudflare Access の Service Token（`CF-Access-Client-Id` と `CF-Access-Client-Secret`）か、`Authorization: Bearer` に `PREDICT_SECRET` を付けて呼びます。パスをアプリで分けているときは、Access に `notify/test` を追加し、AUD が既存と違うときは `CF_ACCESS_AUD` にカンマ区切りで足します。秘密の値自体はこのリポジトリに書きません。
+
+Webhook が未設定なら `503` と `{"ok":false,"error":"webhook_not_configured"}` です。届いたときは `200`、受け口が 2xx 以外または通信失敗のときは `502` です。応答に URL とキーは入れません。
+
+送る JSON は `type` が `race_failed` で、`test` が `true` です。`race_key` は `20990101-01-01`、`run_id` は `test`、`attempts` は `0` です。レースは動きません。
+
+```bash
+curl -X POST \
+  -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
+  -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
+  "https://jra-dify-pipeline.hdsk.workers.dev/notify/test"
+```
+
+`PREDICT_SECRET` で呼ぶ場合:
+
+```bash
+curl -X POST \
+  -H "Authorization: Bearer $PREDICT_SECRET" \
+  "https://jra-dify-pipeline.hdsk.workers.dev/notify/test"
+```
 
 ## 各場 1R の URL 検証とメール通知
 
@@ -435,7 +522,8 @@ npm run deploy
 | Dify 成功 | `console.log` | `Dify succeeded: ...` |
 | Dify タイムアウト／切断 | `console.warn` | `Dify timeout\|disconnect (ack, no retry): ...` |
 | Dify リトライ対象失敗 | `console.error` | `Dify retryable failure: ...` |
-| Dify 最終失敗メール | `console.log` | `Notifying Dify failure for ...` |
+| Dify 最終失敗（Webhook 未設定） | `console.log` | `Notifying Dify failure for ...` |
+| Webhook | `console.log` / `console.error` | `{"event":"notify_sent","type":"race_failed","status":204}` または `notify_failed`。`type` は `batch_completed` のこともある。URL とキーは出ない |
 | 馬場取得の成功 | `console.log` | `baba_fetch_ok`。`colo` は外向き fetch の拠点（trace）。`requestColo` は `request.cf.colo`。`egressColo` / `loc` は trace。`placement` はリクエストの `cf-placement` |
 | 馬場取得の失敗 | `console.error` / `console.warn` | `baba_fetch_failed`。cushion / moist は error、index は warn。`status` に 403 など。拠点フィールドは成功時と同じ |
 
@@ -619,8 +707,12 @@ curl -H "Authorization: Bearer $PREDICT_SECRET" \
 DIFY_API_KEY=your-dify-api-key
 DIFY_API_URL=https://api.dify.ai/v1/workflows/run
 PREDICT_SECRET=local-dev-secret
-# 任意: 馬柱 URL エラー通知（本番は Cloudflare Email バインディング。宛先だけローカルでも可）
+# 任意: 馬柱 URL エラー通知と、Webhook 未設定時の最終失敗メール
 # NOTIFY_EMAIL=you@example.com
+# 任意: 最終失敗と一括完了の Webhook。値は書かない。ヘッダー名を変えるときだけ 3 行目
+# NOTIFY_WEBHOOK_URL=
+# NOTIFY_WEBHOOK_KEY=
+# NOTIFY_WEBHOOK_KEY_HEADER=Authorization
 ```
 
 ```bash
@@ -821,9 +913,9 @@ N の変更はデプロイ不要です。次のバッチが KV を読み直し�
 
 `max_concurrency` を 1 にしてあるので、別のバッチが同じ時間に Dify を呼びません。バッチの先頭 N 件だけを並列に送り、それより後ろは同じキューへ新しいメッセージとして戻してから ack します。`retry()` で戻すと `attempts` が増え、Dify を呼ぶ前にリトライ上限へ届くため使いません。戻したメッセージには `priorAttempts` が付き、失敗判定の試行回数は延期の前から続きます。延期が一度も無いメッセージは、これまでどおりキューの `attempts` だけを見ます。
 
-処理したメッセージの成功・タイムアウト／切断・失敗リトライ・最終回のメールは従来どおりです。最終回は試行回数 4（初回 + リトライ 3 回）でメールして ack します。
+処理したメッセージの成功・タイムアウト／切断・失敗リトライは従来どおりです。最終回は試行回数 4（初回 + リトライ 3 回）で通知して ack します。`NOTIFY_WEBHOOK_URL` があれば Webhook、無ければメールです。
 
-Dead Letter Queue は未設定です。リトライ対象のエラーが上限を超えた場合はメール通知のうえ ack します（タイムアウト／切断は最初から ack）。
+Dead Letter Queue は未設定です。リトライ対象のエラーが上限を超えた場合は通知のうえ ack します（タイムアウト／切断は最初から ack）。通知の POST が失敗しても、そのレースは ack したままです。
 
 ### `GET|POST|PUT /concurrency`
 
