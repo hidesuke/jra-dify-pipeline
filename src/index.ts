@@ -11,6 +11,7 @@ import {
 import {
   handleNotifyTest,
   notifyBatchCompleted,
+  notifyDifyAttempt,
   notifyDifyFailure,
   notifyRaceUrlFailures,
 } from "./notify.ts";
@@ -34,8 +35,9 @@ import {
   DIFY_QUEUE_MAX_RETRIES,
   isFinalQueueAttempt,
   runDifyWorkflowStreaming,
-  shouldRetryOutcome,
+  type DifyRunOutcome,
 } from "./dify.ts";
+import { decideDifyAttempt } from "./difyError.ts";
 import { robotsTxtResponse, withNoindex } from "./crawlGuard.ts";
 import {
   effectiveAttempts,
@@ -84,6 +86,11 @@ export interface Env {
   NOTIFY_WEBHOOK_KEY?: string;
   /** キーを載せるヘッダー名。未設定なら Authorization */
   NOTIFY_WEBHOOK_KEY_HEADER?: string;
+  /**
+   * dify_error をいつ送るか。平文。all（既定）/ final_only / off。
+   * race_failed の最終失敗は絞らない。課金切れの再試行停止も絞らない。
+   */
+  NOTIFY_DIFY_ERROR_MODE?: string;
 }
 
 /** RaceMessage に載せる馬場サマリ（remarks へ差し込む） */
@@ -160,6 +167,23 @@ function raceLabel(body: RaceMessage): string {
   return `${body.targetDate} 場:${body.venueCode} ${body.raceNo}R`;
 }
 
+function logDifyOutcome(remarks: string, outcome: DifyRunOutcome, category: string): void {
+  const run = outcome.workflowRunId ? ` run=${outcome.workflowRunId}` : "";
+  if (category === "llm_billing_or_quota") {
+    console.error(`Dify billing or quota (final, no retry): ${remarks}${run} ${outcome.detail}`);
+    return;
+  }
+  if (outcome.kind === "success") {
+    console.log(`Dify succeeded: ${remarks}${run}`);
+    return;
+  }
+  if (outcome.kind === "timeout" || outcome.kind === "disconnect") {
+    console.warn(`Dify ${outcome.kind} (ack, no retry): ${remarks} ${outcome.detail}`);
+    return;
+  }
+  console.error(`Dify retryable failure: ${remarks} ${outcome.detail}`);
+}
+
 /** リトライ対象の失敗。最終回だけ通知して ack。途中は retry()（attempts が増える）。通知失敗でも ack は変えない。 */
 async function finishRetryable(
   msg: Message<RaceMessage>,
@@ -217,28 +241,40 @@ async function processRaceMessage(msg: Message<RaceMessage>, env: Env): Promise<
       query,
     });
 
-    if (outcome.kind === "success") {
-      console.log(
-        `Dify succeeded: ${remarks}${outcome.workflowRunId ? ` run=${outcome.workflowRunId}` : ""}`
+    const trace = outcome.trace;
+    const decision = decideDifyAttempt({
+      streamKind: outcome.kind,
+      attempts,
+      mode: env.NOTIFY_DIFY_ERROR_MODE,
+      workflowStatus: trace?.workflowStatus,
+      nodeErrors: trace?.nodeErrors,
+      detail: outcome.detail,
+      maxRetries: DIFY_QUEUE_MAX_RETRIES,
+    });
+    logDifyOutcome(remarks, outcome, decision.category);
+    try {
+      await notifyDifyAttempt(
+        env,
+        {
+          targetDate: msg.body.targetDate,
+          venueCode: msg.body.venueCode,
+          raceNo: msg.body.raceNo,
+          raceUrl,
+          attempts,
+          detail: outcome.detail,
+          workflowRunId: outcome.workflowRunId,
+          workflowStatus: trace?.workflowStatus,
+          exceptionsCount: trace?.exceptionsCount,
+          nodeErrors: trace?.nodeErrors ?? [],
+          occurredAt: new Date(msg.timestamp),
+        },
+        decision
       );
-      ack();
-      return;
+    } catch (notifyError) {
+      console.error(`Dify notify failed (ack unchanged): ${remarks}`, notifyError);
     }
-
-    if (!shouldRetryOutcome(outcome)) {
-      // timeout / disconnect → 正常終了扱い（再実行しない）
-      console.warn(`Dify ${outcome.kind} (ack, no retry): ${remarks} ${outcome.detail}`);
-      ack();
-      return;
-    }
-
-    console.error(`Dify retryable failure: ${remarks} ${outcome.detail}`);
-    await finishRetryable(
-      msg,
-      env,
-      { attempts, detail: outcome.detail, workflowRunId: outcome.workflowRunId },
-      { ack, retry }
-    );
+    if (decision.retry) retry();
+    else ack();
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     console.error(`Dify consumer threw: ${remarks} ${detail}`);
@@ -353,6 +389,7 @@ export default {
   // 2. Queue Consumer: Dify API を streaming でキック。
   //    同時に投げるのは N 件（KV、未設定なら 3）。バッチは max_concurrency=1 で 1 本だけ。
   //    成功 = workflow_finished(succeeded)。タイムアウト／切断は ack。他エラーは最大 3 回リトライ後に通知。
+  //    途中ノードの異常は dify_error。課金切れはその試行で最終失敗にし、開催日の通知は最初の 1 件。
   async queue(batch: MessageBatch<RaceMessage>, env: Env): Promise<void> {
     const setting = await readConcurrency(env.CHECKSUM_SEED);
     const { active, deferred } = splitForConcurrency(batch.messages, setting.concurrency);

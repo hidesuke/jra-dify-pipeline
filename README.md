@@ -15,7 +15,7 @@ Cron（金・土 16:45 JST） ─┐
 GET|POST /run（認証必須） ─┴─→ KV の seed で URL 生成 → 各場1R検証 → jra-race-queue → Dify（同時 N 件、既定 3）
 GET|POST /kick（フォーム）─┘                         └─ エラーページならメール（/seed リンク）＋その場をスキップ
 GET|POST|PUT /concurrency（認証必須） → KV の N を読む／書く（次のバッチから。デプロイ不要）
-POST /notify/test（認証必須） → 受け口へテスト通知を 1 件送る（レースは動かさない）
+POST /notify/test（認証必須） → 受け口へテスト通知を 1 件送る（レースは動かさない。既定は race_failed。?type=dify_error で途中エラー）
 GET|HEAD /stats/jockey-trainer（認証必須。読み取り専用トークン可） → KV の騎手・調教師成績 JSON
 POST /stats/jockey-trainer（フル権限のみ） → 同じキーへ保存
 
@@ -38,10 +38,10 @@ GET /seed        → 失敗した場の正しい 1R URL を入れて、その場
 | `GET /baba` | 馬場データの確認用ダンプ（全計測）。認証なし。キュー投入なし |
 | `GET /robots.txt` | クローラ向けに `Disallow: /`（主要 AI ボット UA も明示）。索引・学習クローラ向けの最低限対策 |
 | `GET /concurrency` または `POST /concurrency`・`PUT /concurrency` | Dify へ同時に投げるレース数 N を読む／書く。認証は `/run` と同じ。未設定なら 3。1〜10 の整数。保存先は KV。次の Queue バッチから反映され、デプロイは不要 |
-| `POST /notify/test` | 受け口へ `race_failed` のテストを 1 件送る。認証は `/run` と同じ。`test: true` が付く。レースもメールも動かさない |
+| `POST /notify/test` | 受け口へテストを 1 件送る。認証は `/run` と同じ。既定は `race_failed`。`?type=dify_error` で途中エラーのテスト。`test: true` が付く。レースもメールも動かさない |
 | `GET /stats/jockey-trainer` または `HEAD` | 騎手・調教師の直近成績 JSON。認証必須。フル権限に加え、読み取り専用 Service Token も通す。未登録は `404` |
 | `POST /stats/jockey-trainer` | 成績 JSON を KV に保存する。フル権限のみ。読み取り専用トークンは `403` |
-| `queue` | Queue consumer。バッチの先頭 N 件だけ Dify へ並列に streaming POST する。余りは試行回数を増やさずにキューへ戻す。`workflow_finished`(succeeded) で成功。タイムアウト／切断は ack（リトライなし）。他エラーは最大 3 回リトライし、尽きると Webhook（未設定ならメール） |
+| `queue` | Queue consumer。バッチの先頭 N 件だけ Dify へ並列に streaming POST する。余りは試行回数を増やさずにキューへ戻す。`workflow_finished`(succeeded) で成功。タイムアウト／切断は ack（リトライなし）。他エラーは最大 3 回リトライし、尽きると Webhook（未設定ならメール）。途中ノードの異常は `dify_error`。課金切れはその試行で最終失敗にし、同じ開催日の同種の通知は最初の 1 件 |
 
 公開応答には `X-Robots-Tag: noindex, nofollow, noarchive` を付けます。HTML には同内容の `<meta name="robots">` もあります。`/baba/latest` など **意図した API 呼び出しは塞ぎません**（robots を無視しない正規クローラ向け）。
 
@@ -113,9 +113,10 @@ npm install
 | `PREDICT_SECRET` | `/run`・`/kick`・`/seed`・`/concurrency`・`POST /stats/jockey-trainer` 用（代替） | 自分で決めた共有秘密。Cloudflare からは発行されない。CLI では `Authorization: Bearer` に付ける |
 | `NOTIFY_EMAIL` | 通知用 | 馬柱 URL エラーと、Webhook 未設定時のレース最終失敗の宛先。**Email Routing で Verify 済みの Destination address**。`wrangler.jsonc` の `vars` に定義（ダッシュボードと同期） |
 | `NOTIFY_FROM` | いいえ | 送信元。`koumeinowana.info` 上のアドレス。`wrangler.jsonc` の vars 既定は `noreply@koumeinowana.info` |
-| `NOTIFY_WEBHOOK_URL` | 任意の Secret | レース最終失敗と一括投入完了の POST 先。未設定または空白なら Webhook は送らない。`wrangler.jsonc` には書かない |
+| `NOTIFY_WEBHOOK_URL` | 任意の Secret | レース最終失敗、途中ノードの `dify_error`、一括投入完了の POST 先。未設定または空白なら Webhook は送らない。`dify_error` はメールに戻さない。`wrangler.jsonc` には書かない |
 | `NOTIFY_WEBHOOK_KEY` | 任意の Secret | 上の URL へ付けるキーの**値だけ**。Worker が `Authorization: Bearer` を付ける。空なら認証ヘッダーは付けない |
 | `NOTIFY_WEBHOOK_KEY_HEADER` | いいえ（平文） | キーを載せるヘッダー名。未設定または空白なら `Authorization`。`Authorization` 以外の名前のときは `Bearer` を付けず値をそのまま入れる。`Content-Type` と `Content-Length` は使わない |
+| `NOTIFY_DIFY_ERROR_MODE` | いいえ（平文） | `dify_error` をいつ送るか。`all`（既定。再試行の途中でもノードエラーがあれば送る）/ `final_only`（その試行でリトライが終わるときだけ）/ `off`（送らない）。`wrangler.jsonc` の `vars` に `all`。`race_failed` と課金切れの再試行停止は絞らない |
 
 `/run`・`/kick`・`/verify`・`/seed`・`/concurrency`・`/notify/test`・`/stats/jockey-trainer` は `CF_ACCESS_TEAM_DOMAIN` と `CF_ACCESS_AUD`、または `PREDICT_SECRET` の少なくとも一方が無いと `503` です。インデックス `/` と `/baba`・`/baba/latest` は認証しません。読み取り専用トークン（`CF_ACCESS_STATS_READ_*`）が通るのは `GET`/`HEAD /stats/jockey-trainer` だけです。
 
@@ -162,16 +163,19 @@ Queue consumer が `DIFY_API_URL` へ `POST` する JSON:
 
 | 結果 | 動作 |
 | --- | --- |
-| `workflow_finished` かつ `status=succeeded` | ack（成功） |
-| SSE `error` で message に timeout / timed out | ack（再実行しない。Dify 側では完了していることが多い） |
-| HTTP 408 / 504 / 524、またはストリーム切断 | ack（再実行しない） |
-| 上記以外のエラー（LLM／実行失敗、429 など） | 最大 3 回リトライ。尽きると Webhook（未設定ならメール）して ack。通知が失敗しても ack と試行回数は変えない |
+| `workflow_finished` かつ `status=succeeded` | ack（成功）。途中に failed / exception / node_retry があれば `dify_error` も送る |
+| SSE `error` で message に timeout / timed out | ack（再実行しない。Dify 側では完了していることが多い）。`dify_error`（`outcome=timeout`）は送る。`race_failed` は送らない |
+| HTTP 408 / 504 / 524、またはストリーム切断 | ack（再実行しない）。`dify_error` は送る。`race_failed` は送らない |
+| 上記以外のエラー（LLM／実行失敗、429 のレート制限など） | 最大 3 回リトライ。途中でもノードの異常があれば `dify_error`（`NOTIFY_DIFY_ERROR_MODE=all` のとき）。尽きると `dify_error` のあと `race_failed`（Webhook 未設定ならメール）して ack。通知が失敗しても ack と試行回数は変えない |
+| 課金切れ・クォータ超過（`category=llm_billing_or_quota`） | そのレースはやり直さない。すぐ最終失敗として `dify_error` のあと `race_failed`。同じ開催日の 2 件目以降はログだけ |
 
 チェックサムは場・回次・日次・月・日を、それぞれ十の位と一の位に分けて足します。2026-06 から 2026-10 の実 URL（小倉の場コード 10、函館の日次 10〜12、2026-10-18 の新潟・東京・京都を含む）で、同じ seed が場をまたいで一致することを確認しています。ある場だけ合わせたいときは `/seed` でその場の 1R URL を入れ、その場・年・回だけ別の seed を保存します。共通 seed は変わりません。
 
 ## Webhook 通知
 
-レースが再試行を終えて最終的に失敗したときと、一括投入（Cron、`/run`、`/seed` の再投入）が終わったときに、運用 Bot の受け口へ JSON を 1 回 POST します。再試行の途中では送りません。タイムアウト／切断は成功扱いなので送りません。通知の失敗でジョブを失敗させたり、Queue の再試行を足したりはしません。待ちは約 10 秒で、本文は読みません。ログに出すのは `type` と HTTP ステータスだけで、URL とキーは出しません。
+レースが再試行を終えて最終的に失敗したとき（`race_failed`）と、一括投入（Cron、`/run`、`/seed` の再投入）が終わったとき（`batch_completed`）に、運用 Bot の受け口へ JSON を 1 回 POST します。それに加えて、Dify のストリームで途中ノードが失敗したときや、ワークフローが失敗・部分成功・停止・タイムアウト・切断で終わったときに `dify_error` を送ります。`race_failed` は最終失敗のままです。タイムアウト／切断では `race_failed` は送りません。通知の失敗でジョブを失敗させたり、Queue の再試行を足したりはしません。待ちは約 10 秒で、本文は読みません。ログに出すのは `type` と HTTP ステータスだけで、URL とキーは出しません。
+
+Dify に渡す `inputs` と `query` は変えていません。通知はストリームを読むついでに足しただけです。
 
 bashira 版（`jra-bashira-pipeline` 0.4.0 以降）と同じく、次の Secret を使います。値はこのリポジトリに置きません。`npx wrangler secret put` か、ダッシュボードの Settings → Variables and Secrets で入れます。`secret put` はそれ自体がデプロイです。通知が要らないときは置かないでください。
 
@@ -187,10 +191,11 @@ bashira 版（`jra-bashira-pipeline` 0.4.0 以降）と同じく、次の Secret
 | 出来事 | `NOTIFY_WEBHOOK_URL` がある | 無い、または空白 |
 | --- | --- | --- |
 | レースの最終失敗 | Webhook のみ。届かなくてもメールには戻さない | 従来のメール（`EMAIL` と宛先があるとき） |
+| 途中ノードなどの `dify_error` | Webhook のみ | 送らない（メールは無い） |
 | 一括投入の完了 | Webhook のみ | 送らない（完了のメールは元々無い） |
 | 馬柱 URL の検証失敗 | 従来のメール | 従来のメール |
 
-一括完了は、その日のレースを Queue に入れ終えた時点です。Queue の各レースが Dify を終えるまで待ちません。件数を数える KV も足していません（Free プラン向けに、通知は fetch 1 回だけです）。bashira 版に `batch_completed` は無く、開催日バッチが上限で失敗したときの `batch_failed` があります。こちらは成功側の完了なので `batch_completed` にしています。
+一括完了は、その日のレースを Queue に入れ終えた時点です。Queue の各レースが Dify を終えるまで待ちません。一括完了の件数を数える KV は足していません（Free プラン向けに、その通知は fetch 1 回だけです）。課金切れの抑制だけ、既存の `CHECKSUM_SEED` に開催日 1 件の印を置きます。bashira 版に `batch_completed` は無く、開催日バッチが上限で失敗したときの `batch_failed` があります。こちらは成功側の完了なので `batch_completed` にしています。
 
 最終失敗の例（値はダミー）:
 
@@ -202,6 +207,7 @@ bashira 版（`jra-bashira-pipeline` 0.4.0 以降）と同じく、次の Secret
   "run_id": "dummy-run",
   "phase_at_failure": "dify",
   "error": "HTTP 500: dummy",
+  "category": "workflow_failed",
   "attempts": 4,
   "http_status": 500,
   "inspect_path": "/verify?date=2026-09-12&venue=06&race=1",
@@ -210,7 +216,76 @@ bashira 版（`jra-bashira-pipeline` 0.4.0 以降）と同じく、次の Secret
 }
 ```
 
-`race_key` は bashira と同じ `YYYYMMDD-場コード2桁-レース番号2桁` です。`run_id` は Dify の workflow run id で、ストリームに無ければ空文字です。`phase_at_failure` は常に `dify` です。`http_status` は本文から読めたときだけ入ります。`inspect_path` と `jobs_path` は、この Worker の `/verify` と `/run` です（bashira の `/admin/inspect` と `/admin/jobs` ではありません）。`pipeline` はこの Worker であることを受け口が区別するためのフィールドです。
+`race_key` は bashira と同じ `YYYYMMDD-場コード2桁-レース番号2桁` です。`run_id` は Dify の workflow run id で、ストリームに無ければ空文字です。`phase_at_failure` は常に `dify` です。`category` は下の `dify_error` と同じ分類です。既存の項目はそのままです。`http_status` は本文から読めたときだけ入ります。`inspect_path` と `jobs_path` は、この Worker の `/verify` と `/run` です（bashira の `/admin/inspect` と `/admin/jobs` ではありません）。`pipeline` はこの Worker であることを受け口が区別するためのフィールドです。
+
+### 途中エラー `dify_error`
+
+ストリーミングの `node_finished` と `node_retry` を、実行中に集めます。実行後の Service API ではノード単位の結果が取れないためです。`node_started` は読み飛ばします。成功したノードは集めません。集めるのは `node_id`、`title`、`node_type`、`status`、`error`、`retry_index` です。exception（異常処理の Default Value / Fail Branch）の `error` は `outputs.error_type` と `outputs.error_message` だけで、ノードの出力本文は入れません。`node_retry` の `status` は `retry` です。件数は 12 件、`error` は 240 文字、`node_id` / `title` / `node_type` は 80 文字で切ります。`workflow_run_id` と、`workflow_finished` の `status` / `exceptions_count` も残します。
+
+各試行の終わりに、次のどれかに当てはまれば、その試行につき 1 回だけ送ります。
+
+- ノードの失敗（`failed` / `exception` / `node_retry`）が 1 件以上あった。ワークフローが最後に成功した場合も含む
+- ワークフローが `partial-succeeded` / `failed` / `stopped` で終わった
+- タイムアウトまたは切断で終わった。それまでに集めたノードのエラーを添える
+
+`NOTIFY_DIFY_ERROR_MODE` で量を絞れます。
+
+| 値 | 動き |
+| --- | --- |
+| `all`（既定） | 上の条件なら、再試行の途中でも送る |
+| `final_only` | その試行でリトライが終わるときだけ送る（成功、タイムアウト、切断、最後の失敗、課金切れ） |
+| `off` | `dify_error` は送らない。`race_failed` はこれまでどおり |
+
+同じ試行で `dify_error` と `race_failed` の両方を送るときは、`dify_error` を送り終えてから `race_failed` を送ります。最終失敗では両方が届きます。通知の POST が失敗しても ack と再試行回数は変えません。
+
+`category` は次のいずれかです。大文字小文字は区別しません。
+
+| `category` | いつ |
+| --- | --- |
+| `llm_billing_or_quota` | quota、RESOURCE_EXHAUSTED、billing、dunning、402、credit。429 でもこの文言があればこちら |
+| `rate_limit` | 課金文言が無い 429、rate limit、too many requests |
+| `node_error` | ノードの failed / exception / retry で、上のどちらでもない |
+| `timeout` | タイムアウトで終わった |
+| `disconnect` | 切断で終わった |
+| `workflow_failed` | ノードの失敗が無く、ワークフローや HTTP が失敗した |
+
+課金切れとクォータ超過は、やり直しても直りません。`category` が `llm_billing_or_quota` のときは、そのレースの再試行をやめて、すぐ最終失敗にします。`dify_error`（モードが `off` でなければ）のあとに `race_failed` も送ります。`outcome` は `failed` です。他のレースの投入は止めません。Dify への同時実行数も変えません。
+
+同じ開催日に全レース分の通知が届かないよう、既存の `CHECKSUM_SEED` に `dify_billing_notified:YYYY-MM-DD` を TTL 48 時間で置きます。書き込みは、その日の印が無いときの 1 回だけです。届いた 1 件の `dify_error` には `suppress_following: true` が付き、同じ日の他のレースも同じ理由で失敗する可能性が高いことを示します。2 件目以降は `dify_error` も `race_failed` も送らず、ログ `dify_billing_suppressed` だけです。そのレース自体は ack して再試行しません。
+
+途中エラーの例（値はダミー）:
+
+```json
+{
+  "type": "dify_error",
+  "pipeline": "jra-dify-pipeline",
+  "race_key": "20260912-06-01",
+  "date": "2026-09-12",
+  "run_id": "dummy-run",
+  "workflow_run_id": "dummy-run",
+  "attempt": 1,
+  "final": true,
+  "outcome": "failed",
+  "workflow_status": "failed",
+  "exceptions_count": 1,
+  "node_errors": [
+    {
+      "node_id": "node-llm-1",
+      "title": "LLM",
+      "node_type": "llm",
+      "status": "failed",
+      "error": "[gemini] You exceeded your current quota",
+      "retry_index": 0
+    }
+  ],
+  "category": "llm_billing_or_quota",
+  "occurred_at_jst": "2026-09-11T16:45:01+09:00",
+  "jobs_path": "/run?date=2026-09-12&venue=06&race=1",
+  "suppress_following": true
+}
+```
+
+`date` は `race_key` の日付（`YYYY-MM-DD`）です。`occurred_at_jst` は必ず入ります。`run_id` と `workflow_run_id` は同じ workflow run id です。`attempt` は 1 始まりの試行回数、`final` はこの試行でリトライが終わるかです。`outcome` は `succeeded` / `retrying` / `failed` / `timeout` / `disconnect` です。`jobs_path` は `race_failed` と同じ `/run` です。`suppress_following` は、その開催日の課金切れ通知の先頭の 1 件だけに付きます。
 
 一括完了の例（値はダミー）:
 
@@ -234,7 +309,29 @@ bashira 版（`jra-bashira-pipeline` 0.4.0 以降）と同じく、次の Secret
 
 Webhook が未設定なら `503` と `{"ok":false,"error":"webhook_not_configured"}` です。届いたときは `200`、受け口が 2xx 以外または通信失敗のときは `502` です。応答に URL とキーは入れません。
 
-送る JSON は `type` が `race_failed` で、`test` が `true` です。`race_key` は `20990101-01-01`、`run_id` は `test`、`attempts` は `0` です。レースは動きません。
+クエリが無ければ `type` は `race_failed` で、`test` が `true`、`category` は `workflow_failed` です。`race_key` は `20990101-01-01`、`run_id` は `test`、`attempts` は `0` です。レースは動きません。予想も投入しません。
+
+途中エラーの形を確かめるときは `?type=dify_error` です。`test` は `true`、ダミーの `node_errors` が 1 件入り、既定の `category` は `llm_billing_or_quota` で `suppress_following` も `true` です。`&category=node_error` のように、上の分類名を指定するとその値になります。未知の `category` は既定に戻します。この URL も予想は投入しません。
+
+マージ後の確認は、開催日の `/run` ではなく次です。`PREDICT_SECRET` を Authorization に付けます。
+
+```bash
+curl -X POST \
+  -H "Authorization: Bearer $PREDICT_SECRET" \
+  "https://jra-dify-pipeline.hdsk.workers.dev/notify/test?type=dify_error"
+```
+
+分類を明示するとき:
+
+```bash
+curl -X POST \
+  -H "Authorization: Bearer $PREDICT_SECRET" \
+  "https://jra-dify-pipeline.hdsk.workers.dev/notify/test?type=dify_error&category=llm_billing_or_quota"
+```
+
+応答が `200` なら受け口まで届いています。`502` は受け口が 2xx 以外、または通信失敗です。`503` は Webhook 未設定です。本文に URL とキーは出ません。
+
+既定の `race_failed` を Service Token で送る場合:
 
 ```bash
 curl -X POST \
@@ -532,8 +629,10 @@ npm run deploy
 | Dify 成功 | `console.log` | `Dify succeeded: ...` |
 | Dify タイムアウト／切断 | `console.warn` | `Dify timeout\|disconnect (ack, no retry): ...` |
 | Dify リトライ対象失敗 | `console.error` | `Dify retryable failure: ...` |
+| Dify 課金切れ・クォータ超過 | `console.error` | `Dify billing or quota (final, no retry): ...` |
+| 同じ日の課金切れを省いた | `console.warn` | `{"event":"dify_billing_suppressed","date":"YYYY-MM-DD","race_key":"...","category":"llm_billing_or_quota"}` |
 | Dify 最終失敗（Webhook 未設定） | `console.log` | `Notifying Dify failure for ...` |
-| Webhook | `console.log` / `console.error` | `{"event":"notify_sent","type":"race_failed","status":204}` または `notify_failed`。`type` は `batch_completed` のこともある。URL とキーは出ない |
+| Webhook | `console.log` / `console.error` | `{"event":"notify_sent","type":"dify_error","status":204}` または `notify_failed`。`type` は `race_failed` や `batch_completed` のこともある。URL とキーは出ない |
 | 馬場取得の成功 | `console.log` | `baba_fetch_ok`。`colo` は外向き fetch の拠点（trace）。`requestColo` は `request.cf.colo`。`egressColo` / `loc` は trace。`placement` はリクエストの `cf-placement` |
 | 馬場取得の失敗 | `console.error` / `console.warn` | `baba_fetch_failed`。cushion / moist は error、index は warn。`status` に 403 など。拠点フィールドは成功時と同じ |
 
@@ -719,10 +818,12 @@ DIFY_API_URL=https://api.dify.ai/v1/workflows/run
 PREDICT_SECRET=local-dev-secret
 # 任意: 馬柱 URL エラー通知と、Webhook 未設定時の最終失敗メール
 # NOTIFY_EMAIL=you@example.com
-# 任意: 最終失敗と一括完了の Webhook。値は書かない。ヘッダー名を変えるときだけ 3 行目
+# 任意: 最終失敗、途中エラー、一括完了の Webhook。値は書かない。ヘッダー名を変えるときだけ 3 行目
 # NOTIFY_WEBHOOK_URL=
 # NOTIFY_WEBHOOK_KEY=
 # NOTIFY_WEBHOOK_KEY_HEADER=Authorization
+# dify_error の量。未設定なら all。wrangler.jsonc の vars が既定
+# NOTIFY_DIFY_ERROR_MODE=all
 ```
 
 ```bash
@@ -923,7 +1024,7 @@ N の変更はデプロイ不要です。次のバッチが KV を読み直し�
 
 `max_concurrency` を 1 にしてあるので、別のバッチが同じ時間に Dify を呼びません。バッチの先頭 N 件だけを並列に送り、それより後ろは同じキューへ新しいメッセージとして戻してから ack します。`retry()` で戻すと `attempts` が増え、Dify を呼ぶ前にリトライ上限へ届くため使いません。戻したメッセージには `priorAttempts` が付き、失敗判定の試行回数は延期の前から続きます。延期が一度も無いメッセージは、これまでどおりキューの `attempts` だけを見ます。
 
-処理したメッセージの成功・タイムアウト／切断・失敗リトライは従来どおりです。最終回は試行回数 4（初回 + リトライ 3 回）で通知して ack します。`NOTIFY_WEBHOOK_URL` があれば Webhook、無ければメールです。
+処理したメッセージの成功・タイムアウト／切断・失敗リトライは従来どおりです。最終回は試行回数 4（初回 + リトライ 3 回）で `race_failed` を通知して ack します。`NOTIFY_WEBHOOK_URL` があれば Webhook、無ければメールです。途中ノードの `dify_error` は、最終回でなくても `NOTIFY_DIFY_ERROR_MODE=all` なら送ります。課金切れだけは 1 回目で ack し、同じ開催日の通知は最初の 1 件です。
 
 Dead Letter Queue は未設定です。リトライ対象のエラーが上限を超えた場合は通知のうえ ack します（タイムアウト／切断は最初から ack）。通知の POST が失敗しても、そのレースは ack したままです。
 

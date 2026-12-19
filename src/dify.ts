@@ -4,15 +4,42 @@
  * - 成功: workflow_finished かつ status=succeeded
  * - タイムアウト系 error / 接続切断: ack（リトライしない）
  * - それ以外の失敗: リトライ
+ *
+ * node_finished / node_retry は成功判定を変えない。通知用に trace へ集めるだけ。
+ * ノードの inputs や outputs 本文は持たない。
  */
 
 export const DIFY_QUEUE_MAX_RETRIES = 3; // wrangler.jsonc の max_retries と揃える
 
-export type DifyRunOutcome =
-  | { kind: "success"; workflowRunId?: string; detail: string }
-  | { kind: "timeout"; workflowRunId?: string; detail: string }
-  | { kind: "disconnect"; workflowRunId?: string; detail: string }
-  | { kind: "retryable"; workflowRunId?: string; detail: string };
+/** 通知に載せるノードエラーの件数。超えた分は捨てる。 */
+export const DIFY_NODE_ERROR_MAX_COUNT = 12;
+/** node_id / title / node_type の上限。 */
+export const DIFY_NODE_LABEL_MAX = 80;
+/** ノード error の上限。 */
+export const DIFY_NODE_ERROR_TEXT_MAX = 240;
+
+export interface DifyNodeError {
+  node_id: string;
+  title: string;
+  node_type: string;
+  status: string;
+  error: string;
+  retry_index?: number;
+}
+
+export interface DifyStreamTrace {
+  workflowStatus?: string;
+  exceptionsCount?: number;
+  nodeErrors: DifyNodeError[];
+}
+
+export interface DifyRunOutcome {
+  kind: "success" | "timeout" | "disconnect" | "retryable";
+  workflowRunId?: string;
+  detail: string;
+  /** ストリームを読んだときだけ付く。HTTP 失敗のときは無い。 */
+  trace?: DifyStreamTrace;
+}
 
 export interface DifyRunInput {
   apiUrl: string;
@@ -100,27 +127,43 @@ export function parseSseBlocks(text: string): Array<{ eventType: string | null; 
 /**
  * 1 件分の SSE ストリームを読んで結果を決める。
  * 切断（本文途中終了・読取例外）は disconnect。
+ * 終わった理由とは別に、異常なノードと workflow_finished の status を trace に残す。
  */
 export async function consumeDifySseStream(
   body: ReadableStream<Uint8Array> | null
 ): Promise<DifyRunOutcome> {
   if (!body) {
-    return { kind: "disconnect", detail: "empty response body" };
+    return { kind: "disconnect", detail: "empty response body", trace: emptyTrace() };
   }
 
   const decoder = new TextDecoder();
   const reader = body.getReader();
   let buffer = "";
   let workflowRunId: string | undefined;
+  const trace = emptyTrace();
+
+  const absorb = (ev: { eventType: string | null; data: unknown }) => {
+    const id = extractWorkflowRunId(ev.data, ev.eventType);
+    if (id) workflowRunId = id;
+    const node = collectDifyNodeError(ev.eventType, ev.data);
+    if (node) rememberNodeError(trace, node);
+    const finished = collectWorkflowFinishedMeta(ev.eventType, ev.data);
+    if (!finished) return;
+    if (finished.status) trace.workflowStatus = finished.status;
+    if (finished.exceptionsCount != null) trace.exceptionsCount = finished.exceptionsCount;
+  };
+
+  const finish = (outcome: DifyRunOutcome): DifyRunOutcome => {
+    const runId = workflowRunId ?? outcome.workflowRunId;
+    return { ...outcome, ...(runId ? { workflowRunId: runId } : {}), trace };
+  };
 
   const applyEvents = (chunk: string): DifyRunOutcome | null => {
     for (const ev of parseSseBlocks(chunk)) {
-      const id = extractWorkflowRunId(ev.data);
-      if (id) workflowRunId = id;
+      absorb(ev);
       const outcome = classifySseEvent(ev.eventType, ev.data);
       if (outcome.kind === "ignore") continue;
-      const runId = workflowRunId ?? outcome.workflowRunId;
-      return runId ? { ...outcome, workflowRunId: runId } : outcome;
+      return finish(outcome);
     }
     return null;
   };
@@ -145,11 +188,10 @@ export async function consumeDifySseStream(
       if (decided) return decided;
     }
   } catch (error) {
-    return {
+    return finish({
       kind: "disconnect",
-      workflowRunId,
       detail: error instanceof Error ? error.message : String(error),
-    };
+    });
   } finally {
     try {
       reader.releaseLock();
@@ -158,13 +200,63 @@ export async function consumeDifySseStream(
     }
   }
 
-  return {
+  return finish({
     kind: "disconnect",
-    workflowRunId,
     detail: workflowRunId
       ? `stream ended without workflow_finished (workflow_run_id=${workflowRunId})`
       : "stream ended without workflow_finished",
+  });
+}
+
+/**
+ * node_finished の failed / exception / stopped と、node_retry を 1 件にする。
+ * exception の error は outputs.error_type と outputs.error_message。本文は入れない。
+ * node_retry の status は "retry"。
+ */
+export function collectDifyNodeError(eventType: string | null, payload: unknown): DifyNodeError | null {
+  const obj = asRecord(payload);
+  const type = (eventType ?? (typeof obj?.event === "string" ? obj.event : "")).toLowerCase();
+  const data = asRecord(obj?.data) ?? obj;
+  if (!data) return null;
+
+  if (type === "node_retry") {
+    const retryIndex = integerField(data.retry_index);
+    return {
+      node_id: stringField(data.node_id),
+      title: stringField(data.title),
+      node_type: stringField(data.node_type),
+      status: "retry",
+      error: stringField(data.error),
+      ...(retryIndex == null ? {} : { retry_index: retryIndex }),
+    };
+  }
+
+  if (type !== "node_finished") return null;
+  const status = stringField(data.status).toLowerCase();
+  if (status !== "failed" && status !== "exception" && status !== "stopped") return null;
+  return {
+    node_id: stringField(data.node_id),
+    title: stringField(data.title),
+    node_type: stringField(data.node_type),
+    status,
+    error: status === "exception" ? exceptionErrorText(data) : stringField(data.error),
   };
+}
+
+export function collectWorkflowFinishedMeta(
+  eventType: string | null,
+  payload: unknown
+): { status?: string; exceptionsCount?: number } | null {
+  const obj = asRecord(payload);
+  const type = (eventType ?? (typeof obj?.event === "string" ? obj.event : "")).toLowerCase();
+  if (type !== "workflow_finished") return null;
+  const data = asRecord(obj?.data) ?? obj;
+  if (!data) return null;
+  const status = typeof data.status === "string" ? data.status : undefined;
+  const exceptionsCount = typeof data.exceptions_count === "number" && Number.isFinite(data.exceptions_count)
+    ? data.exceptions_count
+    : undefined;
+  return { status, exceptionsCount };
 }
 
 type Classified = DifyRunOutcome | { kind: "ignore" };
@@ -246,6 +338,49 @@ export function isFinalQueueAttempt(attempts: number, maxRetries = DIFY_QUEUE_MA
   return attempts > maxRetries;
 }
 
+function emptyTrace(): DifyStreamTrace {
+  return { nodeErrors: [] };
+}
+
+function rememberNodeError(trace: DifyStreamTrace, error: DifyNodeError): void {
+  if (trace.nodeErrors.length >= DIFY_NODE_ERROR_MAX_COUNT) return;
+  const clipped: DifyNodeError = {
+    node_id: clipField(error.node_id, DIFY_NODE_LABEL_MAX),
+    title: clipField(error.title, DIFY_NODE_LABEL_MAX),
+    node_type: clipField(error.node_type, DIFY_NODE_LABEL_MAX),
+    status: clipField(error.status, DIFY_NODE_LABEL_MAX),
+    error: clipField(error.error, DIFY_NODE_ERROR_TEXT_MAX),
+  };
+  if (error.retry_index != null) clipped.retry_index = error.retry_index;
+  trace.nodeErrors.push(clipped);
+}
+
+function exceptionErrorText(data: Record<string, unknown>): string {
+  const outputs = asRecord(data.outputs);
+  const errorType = outputs ? stringField(outputs.error_type) : "";
+  const errorMessage = outputs ? stringField(outputs.error_message) : "";
+  if (errorType && errorMessage) return `${errorType}: ${errorMessage}`;
+  if (errorMessage) return errorMessage;
+  if (errorType) return errorType;
+  return stringField(data.error);
+}
+
+function stringField(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function integerField(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return undefined;
+  return value;
+}
+
+function clipField(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  if (flat.length <= max) return flat;
+  if (max <= 3) return flat.slice(0, max);
+  return `${flat.slice(0, max - 3)}...`;
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (value && typeof value === "object" && !Array.isArray(value)) {
     return value as Record<string, unknown>;
@@ -265,12 +400,17 @@ function collectErrorText(obj: Record<string, unknown>): string {
   return parts.join(" ");
 }
 
-function extractWorkflowRunId(payload: unknown): string | undefined {
+function extractWorkflowRunId(payload: unknown, eventType?: string | null): string | undefined {
   const obj = asRecord(payload);
   if (!obj) return undefined;
-  if (typeof obj.workflow_run_id === "string") return obj.workflow_run_id;
+  if (typeof obj.workflow_run_id === "string" && obj.workflow_run_id.trim()) {
+    return obj.workflow_run_id.trim();
+  }
+  const type = (eventType ?? (typeof obj.event === "string" ? obj.event : "")).toLowerCase();
+  // node_* の data.id はノード実行 ID。workflow run id ではない。
+  if (type.startsWith("node_")) return undefined;
   const data = asRecord(obj.data);
-  if (data && typeof data.id === "string") return data.id;
+  if (data && typeof data.id === "string" && data.id.trim()) return data.id.trim();
   return undefined;
 }
 

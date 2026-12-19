@@ -21,7 +21,9 @@
     // Email Routing ドメイン上の From
     "NOTIFY_FROM": "noreply@koumeinowana.info",
     // 失敗メールに載せる /seed の origin
-    "PUBLIC_BASE_URL": "https://jra-dify-pipeline.hdsk.workers.dev"
+    "PUBLIC_BASE_URL": "https://jra-dify-pipeline.hdsk.workers.dev",
+    // dify_error をいつ送るか。all=再試行の途中も / final_only=その試行で終わるときだけ / off=送らない
+    "NOTIFY_DIFY_ERROR_MODE": "all"
   },
   // チェックサム seed と 1R 失敗セッション。binding 名は Worker の env.CHECKSUM_SEED と一致させる
   "kv_namespaces": [
