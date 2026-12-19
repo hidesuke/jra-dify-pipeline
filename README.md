@@ -251,9 +251,19 @@ curl -X POST \
   "https://jra-dify-pipeline.hdsk.workers.dev/notify/test"
 ```
 
+`POST /notify/test` の Worker 側の認証は `authorizePredict` で、`/run` と同じ関数です。サービストークンだけで `200` か `502` が返れば、Worker は JWT の `common_name` を許可しています（`503` の `webhook_not_configured` も認証は通ったあとです。`401` は Worker がトークン名を拒否したときです）。パスをアプリで分けているときは、この結果はパス `notify/test` の Access ポリシーしか見ていません。パス `run` を同じトークンで通すかは、開催の無い日付で確かめます。`1999-01-01` は開催表に無いので、認証のあと `404` になり、Queue にも Webhook の `batch_completed` にも載りません。
+
+```bash
+curl -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
+  -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
+  "https://jra-dify-pipeline.hdsk.workers.dev/run?date=1999-01-01&venue=06&race=1"
+```
+
+本文が `No schedule found for date: 1999-01-01` なら、Access と Worker の両方をサービストークンだけで通過しています。`401` は Worker の拒否、Access のログイン画面やブロックはパス `run` のポリシー側です。開催日の `/run` はここで呼ばないでください。レースを Queue に入れます。
+
 ## 各場 1R の URL 検証とメール通知
 
-Cron および `/run` はキュー投入の直前に、**各場の 1R だけ** JRA 公式ページを GET し、エラーページでないかを確認します。不正な CNAME でも HTTP は 200 のまま「パラメータエラー」ページになるため、ステータスではなく本文（`パラメータエラー` / `error.css` / `.error_code`、出馬表マーカー欠落）で判定します。
+Cron および `/run` はキュー投入の直前に、**選択に含まれる各場の 1R だけ** JRA 公式ページを GET し、エラーページでないかを確認します。`race=8` のように 1R が選択に無いときは、この検証は走りません。そのレースはチェックサムで URL を作って投入します。前回の投入や失敗は見ておらず、同じレースを重ねて入れられます。不正な CNAME でも HTTP は 200 のまま「パラメータエラー」ページになるため、ステータスではなく本文（`パラメータエラー` / `error.css` / `.error_code`、出馬表マーカー欠落）で判定します。
 
 | 結果 | 動作 |
 | --- | --- |

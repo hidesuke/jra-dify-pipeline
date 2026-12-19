@@ -512,6 +512,85 @@ try {
     assert(run.status === 401, `runtime read-only identity cannot open /run, got ${run.status}`);
     assert((await decide({}, env, ctx)) === 401, "runtime read-only identity does not pass authorizePredict");
   }
+
+  {
+    // Access を通ったあとの Worker が見るのは JWT。Client Secret は Worker に届かない。
+    const sent = [];
+    const posts = [];
+    const certFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const target = String(url);
+      if (target === `${TEAM}/cdn-cgi/access/certs`) return certFetch(url);
+      if (target === "https://hooks.example/notify") {
+        posts.push(JSON.parse(String(init?.body)));
+        return new Response(null, { status: 204 });
+      }
+      if (target.includes("accessD.html")) {
+        return new Response('<html><div class="race_title"></div></html>', { status: 200 });
+      }
+      return new Response("<html></html>", { status: 200 });
+    };
+    try {
+      const jwt = await signJwt(basePayload({ common_name: "grok-bot-api" }));
+      const headers = jwtHeaders(jwt, { "CF-Access-Client-Id": "client-from-access" });
+      const env = workerEnv({
+        PREDICT_SECRET: "predict-secret",
+        NOTIFY_WEBHOOK_URL: "https://hooks.example/notify",
+        NOTIFY_WEBHOOK_KEY: "test-key",
+        RACE_QUEUE: {
+          async sendBatch(messages) {
+            sent.push(messages);
+          },
+        },
+      });
+
+      const missingRace = await callWorker("/run?date=2026-09-12&venue=06&race=8", env);
+      assert(missingRace.status === 401, `single race without credentials is 401, got ${missingRace.status}`);
+      const missingDay = await callWorker("/run?date=2026-09-12", env);
+      assert(missingDay.status === 401, `date-only without credentials is 401, got ${missingDay.status}`);
+
+      const rawToken = await callWorker("/run?date=1999-01-01&venue=06&race=1", env, {
+        headers: {
+          "CF-Access-Client-Id": "client-from-access",
+          "CF-Access-Client-Secret": "not-checked-here",
+        },
+      });
+      assert(rawToken.status === 401, `client id and secret without a JWT are 401, got ${rawToken.status}`);
+
+      const noSchedule = await callWorker("/run?date=1999-01-01&venue=06&race=1", env, { headers });
+      assert(noSchedule.status === 404, `service token passes auth for one race, got ${noSchedule.status} ${noSchedule.text}`);
+      assert(noSchedule.text.includes("No schedule found"), "unknown date stops before enqueue");
+      const noScheduleDay = await callWorker("/run?date=1999-01-01", env, { headers });
+      assert(noScheduleDay.status === 404, `service token passes auth for date-only, got ${noScheduleDay.status}`);
+      assert(sent.length === 0 && posts.length === 0, "a date with no meeting does not enqueue or notify");
+
+      const one = await callWorker("/run?date=2026-09-12&venue=06&race=8", env, { headers });
+      assert(one.status === 200 && one.text.includes("Enqueued 1 races"), `one race body: ${one.text}`);
+      assert(sent.length === 1 && sent[0].length === 1, "one queue message");
+      assert(sent[0][0].body.venueCode === "06" && sent[0][0].body.raceNo === 8, "message is the requested race");
+      assert(sent[0][0].body.targetDate === "2026-09-12", "message keeps the date");
+      assert(sent[0][0].body.priorAttempts === undefined, "a fresh /run does not carry prior attempts");
+      const batch = posts.filter((item) => item.type === "batch_completed");
+      assert(batch.length === 1, `one batch notification, got ${posts.length}`);
+      assert(batch[0].source === "run" && batch[0].enqueued === 1, `batch payload ${JSON.stringify(batch[0])}`);
+      assert(Array.isArray(batch[0].skipped_venues) && batch[0].skipped_venues.length === 0, "successful race skips no venue");
+
+      const again = await callWorker("/run?date=2026-09-12&venue=06&race=8", env, { headers });
+      assert(again.status === 200 && sent.length === 2, "the same race can be enqueued again");
+      assert(sent[1][0].body.raceNo === 8 && sent[1][0].body.priorAttempts === undefined, "the second message is also a fresh race");
+
+      const bearer = await callWorker("/run?date=2026-09-12&venue=06&race=7", env, {
+        headers: { Authorization: "Bearer predict-secret" },
+      });
+      assert(bearer.status === 200 && sent.length === 3 && sent[2][0].body.raceNo === 7, "PREDICT_SECRET still enqueues one race");
+
+      const day = await callWorker("/run?date=2026-09-12", env, { headers });
+      assert(day.status === 200 && sent.length === 4 && sent[3].length === 24, `date-only enqueues the day, got ${sent[3]?.length}`);
+      assert(posts.filter((item) => item.type === "batch_completed").at(-1)?.enqueued === 24, "date-only batch counts every race");
+    } finally {
+      globalThis.fetch = certFetch;
+    }
+  }
 } finally {
   globalThis.fetch = originalFetch;
 }
