@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * scheduled は金・土 16:45 JST の発火で、JST 翌日の開催を Queue に入れる。
+ * scheduled は発火すると JST 翌日の開催を Queue に入れる。
+ * 本番の定期起動は止めているので、wrangler.jsonc の crons は空配列である。
  * Usage: node --experimental-strip-types scripts/test-scheduled.mjs
  */
 
@@ -22,8 +23,12 @@ const wrangler = readFileSync(new URL("../wrangler.jsonc", import.meta.url), "ut
 const cronsBody = wrangler.match(/"crons"\s*:\s*\[([\s\S]*?)\]/)?.[1] ?? "";
 const crons = [...cronsBody.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 assert(
-  crons.length === 2 && crons[0] === "45 7 * * FRI" && crons[1] === "45 7 * * SAT",
-  `crons are Fri/Sat 16:45 JST, got ${crons.join(" | ") || "(none)"}`
+  crons.length === 0,
+  `crons are stopped (empty array), got ${crons.join(" | ") || "(none)"}`
+);
+assert(
+  /"triggers"\s*:/.test(wrangler),
+  "triggers key remains so a deploy can clear existing cron triggers"
 );
 
 // 16:45 JST = 07:45 UTC。日付の境界は JST。
